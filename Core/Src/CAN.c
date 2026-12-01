@@ -23,6 +23,27 @@ static volatile uint32_t log_queue_drop_count = 0;
 static TaskHandle_t rx_task = NULL;
 static QueueHandle_t log_queue = NULL;
 
+#define ENCODER_DEBUG_PRINT_INTERVAL_MS 250U
+
+static bool encoder_debug_print_due(uint8_t frame_index)
+{
+    static uint32_t last_print_ms[3];
+    static bool has_printed[3];
+    uint32_t now = HAL_GetTick();
+
+    if (frame_index >= 3) return false;
+    if (!has_printed[frame_index] ||
+        (uint32_t)(now - last_print_ms[frame_index]) >=
+            ENCODER_DEBUG_PRINT_INTERVAL_MS)
+    {
+        last_print_ms[frame_index] = now;
+        has_printed[frame_index] = true;
+        return true;
+    }
+
+    return false;
+}
+
 static void queue_log_row(const char *format, ...)
 {
     char row[CAN_LOG_ROW_SIZE] = {0};
@@ -102,7 +123,7 @@ void CAN_Comm_SetRxTask(void *task_handle)
 /* Overrides the weak HAL callback. Define this only once in the project. */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
-    printf("Message received in callback");
+    //printf("Message received in callback");
     CAN_RxHeaderTypeDef hdr;
     uint8_t data[8];
     bool got_any = false;
@@ -321,7 +342,7 @@ float readTempC(int adc)
 
 void handle_message(const CAN_Message *msg)
 {   
-    printf("Message Received!\n");
+    //printf("Message Received!\n");
     uint64_t raw_data = CAN_Message_ToU64(msg);
 
     if (msg->is_extended)
@@ -345,6 +366,13 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           raw_angle_text, angle_text);
+            if (encoder_debug_print_due(0))
+            {
+                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F2 "
+                       "raw_angle=%s mrot angle=%s mrot\r\n",
+                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
+                       (unsigned long)msg->id, raw_angle_text, angle_text);
+            }
             break;
         }
         case 117815488: { /* PERIODIC_FRAME_3 */
@@ -357,6 +385,14 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           (unsigned long)ts, position_text);
+            if (encoder_debug_print_due(1))
+            {
+                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F3 "
+                       "device_time_ms=%lu position=%s mrot\r\n",
+                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
+                       (unsigned long)msg->id, (unsigned long)ts,
+                       position_text);
+            }
             break;
         }
         case 117815552: { /* PERIODIC_FRAME_4 */
@@ -369,6 +405,14 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           (unsigned long)ts, velocity_text);
+            if (encoder_debug_print_due(2))
+            {
+                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F4 "
+                       "device_time_ms=%lu velocity=%s mRPM\r\n",
+                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
+                       (unsigned long)msg->id, (unsigned long)ts,
+                       velocity_text);
+            }
             break;
         }
         default: break;
