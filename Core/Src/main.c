@@ -103,18 +103,18 @@ TaskHandle_t ThrottleCanTask = NULL;
 static QueueHandle_t canDisplayQueue = NULL;
 static QueueHandle_t canLogQueue = NULL;
 
-static void vLCD_Task(void *pvParameters)
-{
-  (void)pvParameters;
-  static LCD_Handle lcd;
+// static void vLCD_Task(void *pvParameters)
+// {
+//   (void)pvParameters;
+//   static LCD_Handle lcd;
 
-  LCD_Init(&lcd, &hspi3, GPIOB, GPIO_PIN_4, GPIOB, GPIO_PIN_6);
-  LCD_PrintLinePadded(&lcd, 0, "LCD TEST");
-  LCD_PrintLinePadded(&lcd, 1, "SPI DISPLAY OK");
-  LCD_PrintLinePadded(&lcd, 2, "Visible = working");
-  LCD_PrintLinePadded(&lcd, 3, "");
-  vTaskSuspend(NULL);
-}
+//   LCD_Init(&lcd, &hspi3, GPIOB, GPIO_PIN_4, GPIOB, GPIO_PIN_6);
+//   LCD_PrintLinePadded(&lcd, 0, "LCD TEST");
+//   LCD_PrintLinePadded(&lcd, 1, "SPI DISPLAY OK");
+//   LCD_PrintLinePadded(&lcd, 2, "Visible = working");
+//   LCD_PrintLinePadded(&lcd, 3, "");
+//   vTaskSuspend(NULL);
+// }
 
 static void vCAN_RxTask(void *pvParameters)
 {
@@ -354,23 +354,6 @@ static void PrintCanFrame(const CAN_Message *msg)
     printf("\r\n");
 }
 
-static void CanRxTask(void *arg)
-{
-  printf("CAN RX task started\n");
-    (void)arg;
-    CAN_Message msg;
-    for (;;)
-    {
-        printf("RX handling message\n");
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* sleep until ISR wakes us */
-
-        while (CAN_Comm_Pop(&msg))
-        {
-            PrintCanFrame(&msg);  /* Temporary raw-frame diagnostic */
-            handle_message(&msg);
-        }
-    }
-}
 
 
 
@@ -494,7 +477,11 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  printf("Starting main()\r\n");
+  HAL_GPIO_WritePin(GPIOA, 15, GPIO_PIN_SET);
+  HAL_Delay(100);
+  HAL_GPIO_TogglePin(GPIOA, 15);
+  HAL_UART_Transmit(&hlpuart1, (uint8_t*)"hello\r\n", 7, 100);
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -551,12 +538,12 @@ int main(void)
            (unsigned)xPortGetFreeHeapSize());
     Error_Handler();
   }
-  BaseType_t okLCD = xTaskCreate(vLCD_Task, "LCD", 1024, NULL, 5 , &LCD_Task);
-    if (okLCD != pdPASS)
-  {
-    printf("LCD task create failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
-    Error_Handler();
-  }
+  // BaseType_t okLCD = xTaskCreate(vLCD_Task, "LCD", 1024, NULL, 5 , &LCD_Task);
+  //   if (okLCD != pdPASS)
+  // {
+  //   printf("LCD task create failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
+  //   Error_Handler();
+  // }
 
 
   BaseType_t canRxTaskStatus =
