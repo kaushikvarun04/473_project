@@ -10,6 +10,7 @@
 #include "main.h"
 #include "diskio.h"
 #include "FATFS_SD.h"
+#include <stdio.h>
 
 #define TRUE  1
 #define FALSE 0
@@ -213,11 +214,20 @@ static BYTE SD_SendCmd(BYTE cmd, uint32_t arg)
 /* initialize SD */
 DSTATUS SD_disk_initialize(BYTE drv)
 {
-  uint8_t n, type, ocr[4];
+  uint8_t n, type, ocr[4], cmd0_response, cmd8_response = 0xFF;
+  const char *failure_reason = "CMD0 did not return idle state";
   /* single drive, drv should be 0 */
-  if(drv) return STA_NOINIT;
+  if(drv)
+  {
+    printf("SD initialization failed: invalid drive %u\r\n", (unsigned)drv);
+    return STA_NOINIT;
+  }
   /* no disk */
-  if(Stat & STA_NODISK) return Stat;
+  if(Stat & STA_NODISK)
+  {
+    printf("SD initialization failed: no card detected\r\n");
+    return Stat;
+  }
   /* power on */
   SD_PowerOn();
   /* slave select */
@@ -225,12 +235,14 @@ DSTATUS SD_disk_initialize(BYTE drv)
   /* check disk type */
   type = 0;
   /* send GO_IDLE_STATE command */
-  if (SD_SendCmd(CMD0, 0) == 1)
+  cmd0_response = SD_SendCmd(CMD0, 0);
+  if (cmd0_response == 1)
   {
     /* timeout 1 sec */
     Timer1 = 1000;
     /* SDC V2+ accept CMD8 command, http://elm-chan.org/docs/mmc/mmc_e.html */
-    if (SD_SendCmd(CMD8, 0x1AA) == 1)
+    cmd8_response = SD_SendCmd(CMD8, 0x1AA);
+    if (cmd8_response == 1)
     {
       /* operation condition register */
       for (n = 0; n < 4; n++)
@@ -240,27 +252,40 @@ DSTATUS SD_disk_initialize(BYTE drv)
       /* voltage range 2.7-3.6V */
       if (ocr[2] == 0x01 && ocr[3] == 0xAA)
       {
+        failure_reason = "ACMD41 startup timed out";
         /* ACMD41 with HCS bit */
         do {
           if (SD_SendCmd(CMD55, 0) <= 1 && SD_SendCmd(CMD41, 1UL << 30) == 0) break;
         } while (Timer1);
 
         /* READ_OCR */
-        if (Timer1 && SD_SendCmd(CMD58, 0) == 0)
+        if (Timer1)
         {
-          /* Check CCS bit */
-          for (n = 0; n < 4; n++)
+          if (SD_SendCmd(CMD58, 0) == 0)
           {
-            ocr[n] = SPI_RxByte();
-          }
+            /* Check CCS bit */
+            for (n = 0; n < 4; n++)
+            {
+              ocr[n] = SPI_RxByte();
+            }
 
-          /* SDv2 (HC or SC) */
-          type = (ocr[0] & 0x40) ? CT_SD2 | CT_BLOCK : CT_SD2;
+            /* SDv2 (HC or SC) */
+            type = (ocr[0] & 0x40) ? CT_SD2 | CT_BLOCK : CT_SD2;
+          }
+          else
+          {
+            failure_reason = "CMD58 OCR read failed";
+          }
         }
+      }
+      else
+      {
+        failure_reason = "CMD8 voltage/check pattern mismatch";
       }
     }
     else
     {
+      failure_reason = "legacy SD/MMC startup or block-length setup failed";
       /* SDC V1 or MMC */
       type = (SD_SendCmd(CMD55, 0) <= 1 && SD_SendCmd(CMD41, 0) <= 1) ? CT_SD1 : CT_MMC;
       do
@@ -286,11 +311,15 @@ DSTATUS SD_disk_initialize(BYTE drv)
   if (type)
   {
     Stat &= ~STA_NOINIT;
+    printf("SD card initialized (type=0x%02X)\r\n", (unsigned)type);
   }
   else
   {
     /* Initialization failed */
     SD_PowerOff();
+    Stat |= STA_NOINIT;
+    printf("SD initialization failed: %s (CMD0=0x%02X, CMD8=0x%02X)\r\n",
+           failure_reason, (unsigned)cmd0_response, (unsigned)cmd8_response);
   }
   return Stat;
 }

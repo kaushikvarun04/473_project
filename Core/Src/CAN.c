@@ -81,6 +81,36 @@ static void format_microdegrees(char *out, size_t out_size, int32_t value)
              (unsigned long)(magnitude % 1000000u));
 }
 
+static void format_u64_decimal(char out[21], uint64_t value)
+{
+    char reversed[20];
+    size_t digits = 0;
+
+    do {
+        reversed[digits++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value != 0 && digits < sizeof reversed);
+
+    for (size_t i = 0; i < digits; i++)
+        out[i] = reversed[digits - i - 1];
+    out[digits] = '\0';
+}
+
+static bool format_utc_timestamp(char out[25], uint64_t unix_time_ms)
+{
+    time_t unix_seconds = (time_t)(unix_time_ms / 1000u);
+    struct tm *utc_time = gmtime(&unix_seconds);
+
+    if (utc_time == NULL)
+        return false;
+
+    return snprintf(out, 25, "%04d-%02d-%02dT%02d:%02d:%02d.%03luZ",
+                    utc_time->tm_year + 1900, utc_time->tm_mon + 1,
+                    utc_time->tm_mday, utc_time->tm_hour, utc_time->tm_min,
+                    utc_time->tm_sec,
+                    (unsigned long)(unix_time_ms % 1000u)) == 24;
+}
+
 static void format_float_milli(char *out, size_t out_size, float value)
 {
     double scaled = (double)value * 1000.0;
@@ -366,13 +396,13 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           raw_angle_text, angle_text);
-            if (encoder_debug_print_due(0))
-            {
-                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F2 "
-                       "raw_angle=%s mrot angle=%s mrot\r\n",
-                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
-                       (unsigned long)msg->id, raw_angle_text, angle_text);
-            }
+            // if (encoder_debug_print_due(0))
+            // {
+            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F2 "
+            //            "raw_angle=%s mrot angle=%s mrot\r\n",
+            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
+            //            (unsigned long)msg->id, raw_angle_text, angle_text);
+            // }
             break;
         }
         case 117815488: { /* PERIODIC_FRAME_3 */
@@ -385,14 +415,14 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           (unsigned long)ts, position_text);
-            if (encoder_debug_print_due(1))
-            {
-                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F3 "
-                       "device_time_ms=%lu position=%s mrot\r\n",
-                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
-                       (unsigned long)msg->id, (unsigned long)ts,
-                       position_text);
-            }
+            // if (encoder_debug_print_due(1))
+            // {
+            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F3 "
+            //            "device_time_ms=%lu position=%s mrot\r\n",
+            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
+            //            (unsigned long)msg->id, (unsigned long)ts,
+            //            position_text);
+            // }
             break;
         }
         case 117815552: { /* PERIODIC_FRAME_4 */
@@ -405,14 +435,14 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           (unsigned long)ts, velocity_text);
-            if (encoder_debug_print_due(2))
-            {
-                printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F4 "
-                       "device_time_ms=%lu velocity=%s mRPM\r\n",
-                       (unsigned long)HAL_GetTick(), (unsigned)node_id,
-                       (unsigned long)msg->id, (unsigned long)ts,
-                       velocity_text);
-            }
+            // if (encoder_debug_print_due(2))
+            // {
+            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F4 "
+            //            "device_time_ms=%lu velocity=%s mRPM\r\n",
+            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
+            //            (unsigned long)msg->id, (unsigned long)ts,
+            //            velocity_text);
+            // }
             break;
         }
         default: break;
@@ -426,22 +456,26 @@ void handle_message(const CAN_Message *msg)
     case 0x300: /*throttle*/
         if (extract_bits(raw_data, 0, 1)) {
             uint8_t throttle = (uint8_t)decode_physical_value(raw_data, 8, 8, 0, 1.0f);
-            printf("Throttle: %u%%\n", throttle);
+            // printf("Throttle: %u%%\n", throttle);
         }
         break;
     case 0x002: /* GPS time */
         if (extract_bits(raw_data, 0, 1)) {
             uint64_t unix_time_ms = (uint64_t)(TIME_OFFSET * 1000.0) +
                                     extract_bits(raw_data, 8, 40);
-            queue_log_row("%lu,STD,0x002,GPS_TIME,1,-,unix_time_ms,%llu,,",
-                          (unsigned long)HAL_GetTick(),
-                          (unsigned long long)unix_time_ms);
-            time_t now_gmt = (time_t)(unix_time_ms / 1000u);
-            struct tm ts;
-            char buf[80];
-            ts = *localtime(&now_gmt);
-	        strftime(buf, sizeof(buf), "%a %Y-%m-%d %H:%M:%S %Z\n", &ts);
-	         printf("TIME: %s\n", buf);
+            char unix_time_text[21];
+            char utc_time_text[25];
+            format_u64_decimal(unix_time_text, unix_time_ms);
+            if (format_utc_timestamp(utc_time_text, unix_time_ms)) {
+                queue_log_row("%lu,STD,0x002,GPS_TIME,1,-,"
+                              "utc_time,%s,unix_time_ms,%s",
+                              (unsigned long)HAL_GetTick(),
+                              utc_time_text, unix_time_text);
+            } else {
+                queue_log_row("%lu,STD,0x002,GPS_TIME,1,-,"
+                              "utc_time,INVALID,unix_time_ms,%s",
+                              (unsigned long)HAL_GetTick(), unix_time_text);
+            }
         } else {
             queue_log_row("%lu,STD,0x002,GPS_TIME,0,-,,,,",
                           (unsigned long)HAL_GetTick());
@@ -465,7 +499,7 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(), lat_text, lon_text);
             double lat = decode_physical_value(raw_data, 1,  28, LAT_OFFSET,  POS_SCALE);
             double lon = decode_physical_value(raw_data, 29, 29, LONG_OFFSET, POS_SCALE);
-            printf("GPS position (deg, deg): %f, %f\n", lat, lon);
+            // printf("GPS position (deg, deg): %f, %f\n", lat, lon);
         } else {
             queue_log_row("%lu,STD,0x003,GPS_POSITION,0,-,,,,",
                           (unsigned long)HAL_GetTick());

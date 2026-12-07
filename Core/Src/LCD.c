@@ -17,6 +17,7 @@ if (st != HAL_OK) {
 //            st, lcd->hspi->State, lcd->hspi->ErrorCode);
 // }
     HAL_GPIO_WritePin(lcd->cs_port, lcd->cs_pin, GPIO_PIN_SET);
+    HAL_Delay(1);
 }
 
 static void sendCommand(LCD_Handle *lcd, uint8_t cmd) { sendByte(lcd, cmd, false); }
@@ -148,6 +149,23 @@ void LCD_DisplaySpeed(LCD_Handle *lcd, float speed_mph, bool has_fix)
         LCD_PrintLinePadded(lcd, 1, "SPEED: WAITING");
     }
 
-    LCD_PrintLinePadded(lcd, 2, "");
-    LCD_PrintLinePadded(lcd, 3, "");
+}
+
+void LCD_DisplayTime(LCD_Handle *lcd, uint32_t seconds_since_midnight,
+                     bool has_time)
+{
+    if (!has_time) {
+        LCD_PrintLinePadded(lcd, 2, "UTC: WAITING");
+        return;
+    }
+
+    seconds_since_midnight %= 86400u;
+    uint32_t hours = seconds_since_midnight / 3600u;
+    uint32_t minutes = (seconds_since_midnight / 60u) % 60u;
+    uint32_t seconds = seconds_since_midnight % 60u;
+    char buf[21];
+    snprintf(buf, sizeof(buf), "UTC: %02lu:%02lu:%02lu",
+             (unsigned long)hours, (unsigned long)minutes,
+             (unsigned long)seconds);
+    LCD_PrintLinePadded(lcd, 2, buf);
 }

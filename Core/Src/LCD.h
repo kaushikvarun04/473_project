@@ -53,6 +53,8 @@ void LCD_PrintStrAt(LCD_Handle *lcd, uint8_t col, uint8_t row, const char *str);
 void LCD_PrintLinePadded(LCD_Handle *lcd, uint8_t row, const char *text);
 
 void LCD_DisplaySpeed(LCD_Handle *lcd, float speed_mph, bool has_fix);
+void LCD_DisplayTime(LCD_Handle *lcd, uint32_t seconds_since_midnight,
+                     bool has_time);
 
 #ifdef __cplusplus
 }
