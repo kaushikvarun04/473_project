@@ -6,10 +6,11 @@
       "type": "cortex-debug",
       "request": "launch",
       "servertype": "openocd",
-      "gdbPath": "/usr/bin/gdb-multiarch",
-      "objdumpPath": "/usr/bin/arm-none-eabi-objdump",
+      "gdbPath": "/Applications/ArmGNUToolchain/15.3.rel2/arm-none-eabi/bin/arm-none-eabi-gdb",
+      "objdumpPath": "/Applications/ArmGNUToolchain/15.3.rel2/arm-none-eabi/bin/arm-none-eabi-objdump",
       "executable": "${workspaceFolder}/build/InverterProject.elf",
       "device": "STM32L432KC",
+      "rtos": "FreeRTOS",
       "configFiles": [
         "interface/stlink.cfg",
         "target/stm32l4x.cfg"

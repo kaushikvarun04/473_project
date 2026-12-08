@@ -32,6 +32,7 @@
 #include "stdio.h"
 #include "FreeRTOS.h"
 #include "queue.h"
+#include "checkpoint.h"
 
 
 /* USER CODE END Includes */
@@ -89,6 +90,9 @@ uint8_t StartMSG[] = "Starting I2C Scanning: \r\n";
 uint8_t EndMSG[] = "Done! \r\n\r\n";
 
 
+
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -100,6 +104,8 @@ TaskHandle_t ThrottleCanTask = NULL;
 static QueueHandle_t lcdUpdateQueue = NULL;
 static QueueHandle_t canLogQueue = NULL;
 TaskHandle_t ServoTask = NULL;
+static StaticTask_t ServoTaskTCB;
+static StackType_t ServoTaskStack[128];
 
 #define LCD_SD_STATUS_LENGTH (LCD_COLS + 1U)
 
@@ -284,6 +290,14 @@ static void vSdLoggerTask(void *pvParameters)
     printf("SD logger: mount failed (%d), retrying\r\n", (int)result);
     SetSdLcdError("MOUNT", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+  //loads checkpoints from checkpoints.csv
+  FRESULT res = load_checkpoints("0:/data.csv");
+  if(res != FR_OK){
+    printf("Failed to load checkpoints from checkpoints.csv (err: %d)\r\n", res);
+    SetSdLcdStatus("SD: CP LOAD ERR");
+    vTaskDelete(NULL);
+    return;
   }
 
   SetSdLcdStatus("SD: OPENING FILE");
@@ -529,9 +543,11 @@ int main(void)
       Error_Handler();
     }
 
-    BaseType_t ServoTaskStatus = xTaskCreate(vServoTask, "servo", 128, NULL, tskIDLE_PRIORITY + 7, &ServoTask);
-    if (ServoTaskStatus != pdPASS) {
-      printf("Servo task creation failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
+    ServoTask = xTaskCreateStatic(vServoTask, "servo",
+                                 128, NULL, tskIDLE_PRIORITY + 6,
+                                 ServoTaskStack, &ServoTaskTCB);
+    if (ServoTask == NULL) {
+      printf("Servo task creation failed\r\n");
       Error_Handler();
     }
 

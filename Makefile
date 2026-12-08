@@ -40,6 +40,7 @@ Core/Src/main.c \
 Core/Src/freertos.c \
 Core/Src/LCD.c \
 Core/Src/CAN.c \
+Core/Src/checkpoint.c \
 Core/Src/FATFS_SD.c \
 Core/Src/stm32l4xx_it.c \
 Core/Src/stm32l4xx_hal_msp.c \

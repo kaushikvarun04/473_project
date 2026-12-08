@@ -10,6 +10,7 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include "checkpoint.h"
 
 /* ------------------------------------------------------------------ */
 /* RX ring buffer (ISR = producer, one task = consumer)                */
@@ -22,6 +23,8 @@ static volatile uint32_t log_queue_drop_count = 0;
 
 static TaskHandle_t rx_task = NULL;
 static QueueHandle_t log_queue = NULL;
+bool first = true;  /* used for checkpoint math */
+uint32_t zero_time = 0;  /* used for checkpoint math */
 
 #define ENCODER_DEBUG_PRINT_INTERVAL_MS 250U
 
@@ -499,6 +502,12 @@ void handle_message(const CAN_Message *msg)
                           (unsigned long)HAL_GetTick(), lat_text, lon_text);
             double lat = decode_physical_value(raw_data, 1,  28, LAT_OFFSET,  POS_SCALE);
             double lon = decode_physical_value(raw_data, 29, 29, LONG_OFFSET, POS_SCALE);
+            //CHECKPOINT MATH BELOW
+            if(first == true){
+                zero_time = HAL_GetTick();
+                first = false;
+            }
+            checkpoint_math(lat, lon, HAL_GetTick() - zero_time);
             // printf("GPS position (deg, deg): %f, %f\n", lat, lon);
         } else {
             queue_log_row("%lu,STD,0x003,GPS_POSITION,0,-,,,,",
