@@ -429,13 +429,13 @@ static void vServoTask(void *arg) {
   (void)arg;
   uint16_t pos;
   for (;;) {
-    for (pos = 2500; pos >= 500; pos -= 10) {
+    for (pos = 1700; pos >= 1250; pos -= 30) {
       __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pos);
-      vTaskDelay(pdMS_TO_TICKS(20));
+      vTaskDelay(pdMS_TO_TICKS(80));
     }
-    for (pos = 500; pos <= 2500; pos += 10) {
+    for (pos = 1250; pos <= 1700; pos += 30) {
         __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pos);
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(80));
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -480,7 +480,10 @@ int main(void)
   MX_TIM2_Init();
   MX_SPI3_Init();
   MX_USART2_UART_Init();
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 2500);
+  //1750 right end
+  //1500 middle
+  //1200 left end
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 1500 );
   if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2) != HAL_OK)
   {
     Error_Handler();
