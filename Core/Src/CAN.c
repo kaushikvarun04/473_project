@@ -73,6 +73,11 @@ static void format_milli_value(char *out, size_t out_size, int32_t value)
              (unsigned long)(magnitude % 1000u));
 }
 
+static void format_int_value(char *out, size_t out_size, int32_t value)
+{
+    snprintf(out, out_size, "%ld", (long)value);
+}
+
 static void format_microdegrees(char *out, size_t out_size, int32_t value)
 {
     uint32_t magnitude = (value < 0)
@@ -98,6 +103,8 @@ static void format_u64_decimal(char out[21], uint64_t value)
         out[i] = reversed[digits - i - 1];
     out[digits] = '\0';
 }
+
+
 
 static bool format_utc_timestamp(char out[25], uint64_t unix_time_ms)
 {
@@ -125,6 +132,8 @@ static void format_float_milli(char *out, size_t out_size, float value)
 
     format_milli_value(out, out_size, (int32_t)scaled);
 }
+
+
 
 HAL_StatusTypeDef CAN_Comm_Init(CAN_HandleTypeDef *hcan)
 {
@@ -345,6 +354,11 @@ HAL_StatusTypeDef Read_ADC_Throttle_Percent(ADC_HandleTypeDef *hadc,
     if (status != HAL_OK) return status;
 
     *percent = throttle_percent_from_adc(adc_val);
+    char throttle_text[16];
+    format_int_value(throttle_text, sizeof throttle_text,*percent);
+    queue_log_row("%lu, STR, 0x300, THROTTLE,1,-,throttle_%%,%s",
+                        (unsigned long)HAL_GetTick(), throttle_text);
+
     return HAL_OK;
 }
 
@@ -394,8 +408,7 @@ void handle_message(const CAN_Message *msg)
             char angle_text[16];
             format_float_milli(raw_angle_text, sizeof raw_angle_text, raw_angle);
             format_float_milli(angle_text, sizeof angle_text, angle);
-            queue_log_row("%lu,EXT,0x%08lX,PERIODIC_FRAME_2,1,%u,"
-                          "raw_angle_mrot,%s,angle_mrot,%s",
+            queue_log_row("%lu,EXT,0x%08lX,PERIODIC_FRAME_2,1,%u,raw_angle_mrot,%s,angle_mrot,%s",
                           (unsigned long)HAL_GetTick(),
                           (unsigned long)msg->id, (unsigned)node_id,
                           raw_angle_text, angle_text);
@@ -459,6 +472,11 @@ void handle_message(const CAN_Message *msg)
     case 0x300: /*throttle*/
         if (extract_bits(raw_data, 0, 1)) {
             uint8_t throttle = (uint8_t)decode_physical_value(raw_data, 8, 8, 0, 1.0f);
+            char throttle_text[16];
+            format_int_value(throttle_text, sizeof throttle_text, throttle);
+            queue_log_row("%lu, STR, 0x300, THROTTLE,1,-,throttle_%%,%s",
+                          (unsigned long)HAL_GetTick(), throttle_text);
+
             // printf("Throttle: %u%%\n", throttle);
         }
         break;
@@ -530,11 +548,13 @@ void handle_message(const CAN_Message *msg)
             queue_log_row("%lu,STD,0x007,GPS_SPEED,1,-,"
                           "speed_scaled,%s,,",
                           (unsigned long)HAL_GetTick(), speed_text);
-            printf("GPS current speed: %s\r\n", speed_text);
+            printf("1GPS current speed: %s\r\n", speed_text);
+            // LCD_DisplaySpeed(&lcd, speed_text, true);
+
         } else {
             queue_log_row("%lu,STD,0x007,GPS_SPEED,0,-,,,,",
                           (unsigned long)HAL_GetTick());
-            printf("GPS current speed: invalid\r\n");
+            // printf("GPS current speed: invalid\r\n");
         }
         break;
 

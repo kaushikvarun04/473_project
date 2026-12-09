@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ff.h"
-
+#include "LCD.h"
+#include "queue.h"
 typedef struct {
     int8_t a;
     int8_t b;
@@ -103,6 +104,8 @@ void checkpoint_math(double lat, double lon, uint32_t elapsed_ms) {
 
     for (size_t i = s_current_cp; i <= max_idx; i++) {
         const Checkpoint *cp = &s_checkpoints[i];
+        double lat_u = lat * 1e6;
+        double lon_u = lon * 1e6;
 
         if (cp->a * lat + cp->b * lon > cp->c) {
             uint32_t diff = (elapsed_s <= cp->exp_time)
@@ -114,9 +117,24 @@ void checkpoint_math(double lat, double lon, uint32_t elapsed_ms) {
                    (unsigned long)elapsed_ms,
                    (unsigned long)cp->exp_time,
                    (unsigned long)diff);
-
+            printf("lat: %f, lon: %f, a: %d, b: %d, c: %d\r\n",
+                   lat, lon, cp->a, cp->b, cp->c);
             s_current_cp = i + 1;
+            // printf("lcdUpdateQueue=%p\r\n", (void*)lcdUpdateQueue);
+            if (lcdUpdateQueue != NULL) {
+                printf("Sending checkpoint update to LCD queue\r\n");
+                LCD_Update update = {
+                    .type = LCD_UPDATE_CHECKPOINT,
+                    .data.checkpoint = {
+                        .checkpoint_idx = (uint32_t) s_current_cp,
+                        .delta_ms = diff
+                    }
+                };
+            xQueueSendToFront(lcdUpdateQueue, &update, pdMS_TO_TICKS(50));
+            }
             break;
+
+
         }
     }
 }

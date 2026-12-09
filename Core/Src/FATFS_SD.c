@@ -149,33 +149,54 @@ static bool SD_RxDataBlock(BYTE *buff, UINT len)
 #if _USE_WRITE == 1
 static bool SD_TxDataBlock(const uint8_t *buff, BYTE token)
 {
-  uint8_t resp;
+  uint8_t resp = 0xFF;
   uint8_t i = 0;
   /* wait SD ready */
-  if (SD_ReadyWait() != 0xFF) return FALSE;
+  
+  if (SD_ReadyWait() != 0xFF)
+  {
+    printf("SD not ready before data token 0x%02X\r\n", (unsigned)token);
+    return FALSE;
+  }
   /* transmit token */
   SPI_TxByte(token);
-  /* if it's not STOP token, transmit data */
-  if (token != 0xFD)
+  if (token == 0xFD)
   {
-    SPI_TxBuffer((uint8_t*)buff, 512);
-    /* discard CRC */
-    SPI_RxByte();
-    SPI_RxByte();
-    /* receive response */
-    while (i <= 64)
-    {
-      resp = SPI_RxByte();
-      /* transmit 0x05 accepted */
-      if ((resp & 0x1F) == 0x05) break;
-      i++;
-    }
-    /* recv buffer clear */
-    while (SPI_RxByte() == 0);
+    if (SD_ReadyWait() == 0xFF) return TRUE;
+    printf("SD busy timeout after stop token\r\n");
+    return FALSE;
   }
-  /* transmit 0x05 accepted */
+
+  /* if it's not STOP token, transmit data */
+  SPI_TxBuffer((uint8_t*)buff, 512);
+  /* discard CRC */
+  SPI_RxByte();
+  SPI_RxByte();
+  /* receive response */
+  while (i <= 64)
+  {
+    resp = SPI_RxByte();
+    /* transmit 0x05 accepted */
+    if ((resp & 0x1F) == 0x05) break;
+    i++;
+  }
+  /* Wait for the card to finish programming the block. */
+  if (SD_ReadyWait() != 0xFF)
+  {
+    printf("SD busy timeout after data token 0x%02X\r\n", (unsigned)token);
+    return FALSE;
+  }
+  for (int i = 0; i < 8 && resp == 0xFF; i++) {
+      resp = SPI_RxByte();
+  }
+  if ((resp & 0x1F) != 0x05) {
+      printf("SD data write rejected: response=0x%02X\r\n", resp);
+      return FALSE;
+  }
   if ((resp & 0x1F) == 0x05) return TRUE;
 
+  printf("SD data write rejected: token=0x%02X response=0x%02X\r\n",
+         (unsigned)token, (unsigned)resp);
   return FALSE;
 }
 #endif /* _USE_WRITE */
@@ -386,15 +407,28 @@ DRESULT SD_disk_write(BYTE pdrv, const BYTE* buff, DWORD sector, UINT count)
   if (Stat & STA_PROTECT) return RES_WRPRT;
 
   /* convert to byte address */
-  if (!(CardType & CT_SD2)) sector *= 512;
+  if (!(CardType & CT_BLOCK)) sector *= 512;
 
   SELECT();
 
   if (count == 1)
   {
     /* WRITE_BLOCK */
-    if ((SD_SendCmd(CMD24, sector) == 0) && SD_TxDataBlock(buff, 0xFE))
+    BYTE response = SD_SendCmd(CMD24, sector);
+    if (response != 0)
+    {
+      printf("SD CMD24 failed: sector=%lu response=0x%02X\r\n",
+             (unsigned long)sector, (unsigned)response);
+    }
+    else if (SD_TxDataBlock(buff, 0xFE))
+    {
       count = 0;
+    }
+    else
+    {
+      printf("SD sector data write failed: sector=%lu\r\n",
+             (unsigned long)sector);
+    }
   }
   else
   {

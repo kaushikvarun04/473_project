@@ -123,29 +123,39 @@ void LCD_PrintLinePadded(LCD_Handle *lcd, uint8_t row, const char *text)
     }
 }
 
-void LCD_DisplaySpeed(LCD_Handle *lcd, float speed_mph, bool has_fix)
+
+//state 0 = has fix 
+//state 1 = has fix, <5 s old
+//state 2 = has fix, >5 s old
+/* Formats "<label><whole>.<tenth><unit>" from a float, integer-only */
+static void formatTenths(char *buf, size_t size, const char *label,
+                         float value, const char *unit)
+{
+    if (value < 0.0f) value = 0.0f;
+    uint32_t tenths = (uint32_t)(value * 10.0f + 0.5f);
+    if (tenths > 999999u) tenths = 999999u;
+    snprintf(buf, size, "%s%lu.%lu%s", label,
+             (unsigned long)(tenths / 10u), (unsigned long)(tenths % 10u), unit);
+}
+
+
+void LCD_DisplaySpeed(LCD_Handle *lcd, float speed_mph, int state)
 {
     LCD_PrintLinePadded(lcd, 0, "CURRENT SPEED");
 
-    if (has_fix) {
-        char buf[21];
-        uint32_t speed_tenths = (uint32_t)(speed_mph * 10.0f + 0.5f);
-        if (speed_tenths > 999999u) speed_tenths = 999999u;
+    char buf[21];
 
-        memcpy(buf, "SPEED: ", 7);
-        size_t position = 7;
-        uint32_t whole = speed_tenths / 10u;
-        uint32_t divisor = 10000u;
-        while (divisor > 1u && whole < divisor) divisor /= 10u;
-        do {
-            buf[position++] = (char)('0' + (whole / divisor) % 10u);
-            divisor /= 10u;
-        } while (divisor > 0u);
-        buf[position++] = '.';
-        buf[position++] = (char)('0' + speed_tenths % 10u);
-        memcpy(&buf[position], " MPH", sizeof(" MPH"));
+    if (state == 0) {
+        formatTenths(buf, sizeof(buf), "SPEED: ", speed_mph, " MPH");
         LCD_PrintLinePadded(lcd, 1, buf);
-    } else {
+    } else if (state == 1) {
+        formatTenths(buf, sizeof(buf), "OLD SPD: ", speed_mph, " MPH");
+        LCD_PrintLinePadded(lcd, 1, buf);
+    } else if (state == 3) {
+        formatTenths(buf, sizeof(buf), "RPM SPD: ", speed_mph, " MPH");
+        LCD_PrintLinePadded(lcd, 1, buf);
+    }
+    else { // state 2
         LCD_PrintLinePadded(lcd, 1, "SPEED: WAITING");
     }
 
@@ -168,4 +178,32 @@ void LCD_DisplayTime(LCD_Handle *lcd, uint32_t seconds_since_midnight,
              (unsigned long)hours, (unsigned long)minutes,
              (unsigned long)seconds);
     LCD_PrintLinePadded(lcd, 2, buf);
+}
+
+void LCD_DisplayCheckpointDelta(LCD_Handle *lcd, uint32_t checkpoint_idx,
+                                int32_t delta_ms, bool has_checkpoint)
+{
+    if (!has_checkpoint) {
+        LCD_PrintLinePadded(lcd, 3, "CP: WAITING");
+        return;
+    }
+
+    const char *state = (delta_ms >= 0) ? "AHEAD" : "BEHIND";
+    char sign = (delta_ms >= 0) ? '+' : '-';
+    //REVIEW THIS CODE PLEASE
+    uint32_t abs_ms = (delta_ms >= 0)
+                          ? (uint32_t)delta_ms
+                          : (uint32_t)(-(int64_t)delta_ms);
+
+    uint32_t total_sec = (abs_ms + 500u) / 1000u;
+
+    char buf[21];
+    // Formats as e.g. "CP02 AHEAD +1s" or "CP02 BEHIND -12s"
+    snprintf(buf, sizeof(buf), "CP%02lu %s %c%lus",
+             (unsigned long)checkpoint_idx,
+             state,
+             sign,
+             (unsigned long)total_sec);
+
+    LCD_PrintLinePadded(lcd, 3, buf);
 }

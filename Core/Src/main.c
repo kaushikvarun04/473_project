@@ -98,10 +98,44 @@ uint8_t EndMSG[] = "Done! \r\n\r\n";
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+#define DBG_LOG_BUF_SIZE 2048u                 /* must be a power of 2 */
+static char dbgLogBuf[DBG_LOG_BUF_SIZE];
+static volatile uint32_t dbgLogHead = 0, dbgLogTail = 0;
+static volatile uint32_t dbgLogDropped = 0;
+
+/* Safe from any task, ISR, or before the scheduler starts */
+static void DbgLog_PutChar(char c)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  uint32_t next = (dbgLogHead + 1u) & (DBG_LOG_BUF_SIZE - 1u);
+  if (next != dbgLogTail) {
+    dbgLogBuf[dbgLogHead] = c;
+    dbgLogHead = next;
+  } else {
+    dbgLogDropped++;                           /* buffer full: drop */
+  }
+  __set_PRIMASK(primask);
+}
+
+static size_t DbgLog_Read(char *dst, size_t max)
+{
+  size_t n = 0;
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  while (n < max && dbgLogTail != dbgLogHead) {
+    dst[n++] = dbgLogBuf[dbgLogTail];
+    dbgLogTail = (dbgLogTail + 1u) & (DBG_LOG_BUF_SIZE - 1u);
+  }
+  __set_PRIMASK(primask);
+  return n;
+}
+
+
 TaskHandle_t StartSdTask = NULL;
 TaskHandle_t LCD_Task = NULL;
 TaskHandle_t ThrottleCanTask = NULL;
-static QueueHandle_t lcdUpdateQueue = NULL;
+QueueHandle_t lcdUpdateQueue = NULL;
 static QueueHandle_t canLogQueue = NULL;
 TaskHandle_t ServoTask = NULL;
 static StaticTask_t ServoTaskTCB;
@@ -109,28 +143,14 @@ static StackType_t ServoTaskStack[128];
 
 #define LCD_SD_STATUS_LENGTH (LCD_COLS + 1U)
 
-typedef enum
-{
-  LCD_UPDATE_CAN_MESSAGE,
-  LCD_UPDATE_SD_STATUS
-} LCD_UpdateType;
-
-typedef struct
-{
-  LCD_UpdateType type;
-  union
-  {
-    CAN_Message canMessage;
-    char sdStatus[LCD_SD_STATUS_LENGTH];
-  } data;
-} LCD_Update;
 
 static void SetSdLcdStatus(const char *status)
 {
   LCD_Update update = {0};
   update.type = LCD_UPDATE_SD_STATUS;
   snprintf(update.data.sdStatus, sizeof(update.data.sdStatus), "%s", status);
-  xQueueOverwrite(lcdUpdateQueue, &update);
+  // xQueueOverwrite(lcdUpdateQueue, &update);
+  xQueueSend(lcdUpdateQueue, &update, 0);
 }
 
 static void SetSdLcdError(const char *operation, FRESULT result)
@@ -151,25 +171,60 @@ static void vLCD_Task(void *pvParameters)
   LCD_DisplaySpeed(&lcd, 0.0f, false);
   LCD_DisplayTime(&lcd, 0, false);
   LCD_PrintLinePadded(&lcd, 3, "SD: STARTING");
-
+  bool hasSpeed = false;
+  bool has_fix = false;
+  uint32_t last_GPSLock = 0;
+  float last_speed = 0.0f;
+  //lcdUpdateQueue = xQueueCreate(8, sizeof(LCD_Update));
   for (;;)
   {
     if (xQueueReceive(lcdUpdateQueue, &update, portMAX_DELAY) == pdPASS)
     {
-      if (update.type == LCD_UPDATE_SD_STATUS)
+      // if (update.type == LCD_UPDATE_SD_STATUS)
+      // {
+      //   LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
+      // }
+      if(update.type == LCD_UPDATE_CHECKPOINT)
       {
-        LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
+        printf("inside checkpoint update\r\n");
+        LCD_DisplayCheckpointDelta(&lcd, update.data.checkpoint.checkpoint_idx, update.data.checkpoint.delta_ms, true);
       }
       else if (update.type == LCD_UPDATE_CAN_MESSAGE)
       {
         CAN_Message *message = &update.data.canMessage;
         uint64_t raw_data = CAN_Message_ToU64(message);
+        uint32_t base_id = message->id & 0xFFFFFFC0;
+
+        if(!has_fix && message->is_extended && base_id == 117815552){
+          float vel   = extract_float32(raw_data, 32);
+          if(vel > 0.0f){
+            LCD_DisplaySpeed(&lcd, vel, 3);
+          }
+
+        }
         if (message->id == 0x007u)
         {
-          bool has_fix = extract_bits(raw_data, 0, 1) != 0;
+          // printf("GPS speed message received\r\n");
+          has_fix = extract_bits(raw_data, 0, 1) != 0;
+
           float speed_mph =
               (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
-          LCD_DisplaySpeed(&lcd, speed_mph, has_fix);
+          last_speed = speed_mph;
+          if(has_fix){
+            last_GPSLock = HAL_GetTick();
+          }
+          if(!has_fix && (HAL_GetTick() - last_GPSLock < 5000)){
+            speed_mph = last_speed;
+            LCD_DisplaySpeed(&lcd, speed_mph, 1);
+          }else if(!has_fix && (HAL_GetTick() - last_GPSLock >= 5000)){
+            LCD_DisplaySpeed(&lcd, speed_mph, 2);
+            hasSpeed = false;
+          }else{
+            LCD_DisplaySpeed(&lcd, speed_mph, 0);
+          }
+          if(has_fix && !hasSpeed){
+            hasSpeed = true;
+          }
         }
         else if (message->id == 0x002u)
         {
@@ -212,7 +267,8 @@ static void vCAN_RxTask(void *pvParameters)
         LCD_Update update = {0};
         update.type = LCD_UPDATE_CAN_MESSAGE;
         update.data.canMessage = message;
-        xQueueOverwrite(lcdUpdateQueue, &update);
+        //xQueueOverwrite(lcdUpdateQueue, &update);
+        xQueueSend(lcdUpdateQueue, &update, 0);
       }
       handle_message(&message);
       /* The raw CAN_Message is also the record to pass to a future SD logger. */
@@ -243,7 +299,7 @@ static void vThrottleCanTask(void *pvParameters)
 
     if (status != HAL_OK)
     {
-      printf("Throttle CAN task failed: %d\r\n", (int)status);
+      printf("%lu Throttle CAN task failed: %d\r\n", (unsigned long)HAL_GetTick(), (int)status);
     }
 
     vTaskDelay(pdMS_TO_TICKS(THROTTLE_CAN_PERIOD_MS));
@@ -258,14 +314,236 @@ static TaskHandle_t throttleTxHandle = NULL;
 #define SD_LOG_SYNC_ROWS 16U
 #define SD_LOG_SYNC_INTERVAL_MS 1000U
 
+// static void vSdLoggerTask(void *pvParameters)
+// {
+//   (void)pvParameters;
+//   static FIL logFile;
+//   static FIL dbgFile;
+//   char logPath[sizeof(USERPath) + sizeof("LOG.CSV")];
+//   char row[CAN_LOG_ROW_SIZE + 2];
+//   FRESULT result;
+//   int pathLength;
+//   bool dbgOpen = false;
+//   bool dbgDirty = false;
+  
+//   pathLength = snprintf(logPath, sizeof(logPath), "%sLOG.CSV", USERPath);
+//   if (pathLength < 0 || pathLength >= (int)sizeof(logPath))
+//   {
+//     printf("SD logger: CSV path is too long\r\n");
+//     SetSdLcdStatus("SD: PATH ERROR");
+//     vTaskDelete(NULL);
+//     return;
+//   }
+
+//   SetSdLcdStatus("SD: MOUNTING");
+//   for (;;)
+//   {
+//     result = f_mount(&USERFatFS, USERPath, 1);
+//     if (result == FR_OK)
+//     {
+//       printf("SD logger: card mounted\r\n");
+//       SetSdLcdStatus("SD: MOUNTED");
+//       printf("SD stack free: %lu words\r\n",
+//        (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+//       break;
+//     }
+
+//     printf("SD logger: mount failed (%d), retrying\r\n", (int)result);
+//     SetSdLcdError("MOUNT", result);
+//     vTaskDelay(pdMS_TO_TICKS(1000));
+//   }
+//   //loads checkpoints from data.csv
+//   FRESULT res = load_checkpoints("0:/data.csv");
+//   if(res != FR_OK){
+//     printf("Failed to load checkpoints from data.csv (err: %d)\r\n", res);
+//     SetSdLcdStatus("SD: CP LOAD ERR");
+//     vTaskDelete(NULL);
+//     return;
+//   }
+
+//   SetSdLcdStatus("SD: OPENING FILE");
+//   for (;;)
+//   {
+//     result = f_open(&logFile, logPath, FA_OPEN_APPEND | FA_WRITE);
+//     if (result == FR_OK)
+//     {
+//       SetSdLcdStatus("SD: LOGGING");
+//       break;
+//     }
+//     printf("SD logger: opening %s failed (%d), retrying\r\n",
+//            logPath, (int)result);
+//     SetSdLcdError("OPEN", result);
+//     vTaskDelay(pdMS_TO_TICKS(1000));
+//   }
+
+//   dbgOpen = (f_open(&dbgFile, "0:/DEBUG.TXT", FA_OPEN_APPEND | FA_WRITE) == FR_OK);
+//   dbgDirty = false;
+//   if (!dbgOpen) printf("SD logger: DEBUG.TXT open failed\r\n");
+//   else          printf("\r\n===== BOOT =====\r\n");
+
+//   if (f_size(&logFile) == 0)
+//   {
+//     const char header[] = CAN_LOG_CSV_HEADER;
+//     UINT bytesWritten = 0;
+//     result = f_write(&logFile, header, sizeof(header) - 1, &bytesWritten);
+//     if (result != FR_OK || bytesWritten != sizeof(header) - 1)
+//     {
+//       printf("SD logger: writing CSV header failed (%d, %u bytes)\r\n",
+//              (int)result, (unsigned)bytesWritten);
+//       SetSdLcdError("WRITE", result);
+//       f_close(&logFile);
+//       vTaskDelete(NULL);
+//       return;
+//     }
+//     result = f_sync(&logFile);
+//     if (result != FR_OK)
+//     {
+//       printf("SD logger: syncing CSV header failed (%d)\r\n", (int)result);
+//       SetSdLcdError("SYNC", result);
+//       f_close(&logFile);
+//       vTaskDelete(NULL);
+//       return;
+//     }
+//   }
+//     if (result != FR_OK || bytesWritten != sizeof(header) - 1)
+//     {
+//       printf("SD logger: writing CSV header failed (%d, %u bytes)\r\n",
+//              (int)result, (unsigned)bytesWritten);
+//       SetSdLcdError("WRITE", result);
+//       f_close(&logFile);
+//       vTaskDelete(NULL);
+//       return;
+//     }
+
+//     result = f_sync(&logFile);
+//     if (dbgOpen)
+//     {
+//       char chunk[128];
+//       size_t n;
+//       printf("SD logger: writing CSV header failed (%d, %u bytes)\r\n",
+//              (int)result, (unsigned)bytesWritten);
+//       while ((n = DbgLog_Read(chunk, sizeof(chunk))) > 0)
+//       {
+//         UINT bw = 0;
+//         f_write(&dbgFile, chunk, (UINT)n, &bw);
+//       }
+//       f_sync(&dbgFile);
+//       f_close(&dbgFile);
+//     }
+//     if (result != FR_OK)
+//     {
+//       printf("SD logger: syncing CSV header failed (%d)\r\n", (int)result);
+//       SetSdLcdError("SYNC", result);
+//       f_close(&logFile);
+//       vTaskDelete(NULL);
+//       return;
+//     }
+//   }
+
+//   uint32_t rowsSinceSync = 0;
+//   TickType_t lastSync = xTaskGetTickCount();
+
+//   for (;;)
+//   {
+//     if (CAN_Comm_ReadLogRow(row, pdMS_TO_TICKS(100)))
+//     {
+//       size_t rowLength = strlen(row);
+//       row[rowLength] = '\r';
+//       row[rowLength + 1] = '\n';
+//       UINT writeLength = (UINT)(rowLength + 2);
+//       UINT bytesWritten = 0;
+//       result = f_write(&logFile, row, writeLength, &bytesWritten);
+//       if (result != FR_OK || bytesWritten != writeLength)
+//       {
+//         printf("SD logger: writing CSV row failed (%d, %u/%u bytes)\r\n",
+//                (int)result, (unsigned)bytesWritten, (unsigned)writeLength);
+//         SetSdLcdError("WRITE", result);
+//         f_close(&logFile);
+//         vTaskDelete(NULL);
+//         return;
+//       }
+
+//       rowsSinceSync++;
+//       //printf("SD logger: wrote CSV row (%u bytes)\r\n",
+//       //       (unsigned)writeLength);
+//     }
+
+    // TickType_t now = xTaskGetTickCount();
+    // if (rowsSinceSync >= SD_LOG_SYNC_ROWS ||
+    //     (rowsSinceSync > 0 &&
+    //      now - lastSync >= pdMS_TO_TICKS(SD_LOG_SYNC_INTERVAL_MS)))
+    // {
+    //   result = f_sync(&logFile);
+    //   if (result != FR_OK)
+    //   {
+    //     printf("SD logger: syncing CSV failed (%d)\r\n", (int)result);
+    //     SetSdLcdError("SYNC", result);
+    //     f_close(&logFile);
+    //     vTaskDelete(NULL);
+    //     return;
+    //   }
+
+    //   rowsSinceSync = 0;
+    //   lastSync = now;
+    // }
+
+    //FOR LOGGING:
+        /* Drain printf ring buffer into DEBUG.TXT */
+//     if (dbgOpen)
+//     {
+//       static char chunk[128];                  /* static: keep off the stack */
+//       size_t n;
+//       while ((n = DbgLog_Read(chunk, sizeof(chunk))) > 0)
+//       {
+//         UINT bw = 0;
+//         if (f_write(&dbgFile, chunk, (UINT)n, &bw) != FR_OK || bw != n)
+//         {
+//           dbgOpen = false;                     /* give up on debug log, keep CSV going */
+//           printf("SD logger: DEBUG.TXT write failed\r\n");
+//           break;
+//         }
+//         dbgDirty = true;
+//       }
+//     }
+
+//     TickType_t now = xTaskGetTickCount();
+//     bool timeUp = (now - lastSync) >= pdMS_TO_TICKS(SD_LOG_SYNC_INTERVAL_MS);
+//     if (rowsSinceSync >= SD_LOG_SYNC_ROWS ||
+//         ((rowsSinceSync > 0 || dbgDirty) && timeUp))
+//     {
+//       result = f_sync(&logFile);
+//       if (result != FR_OK)
+//       {
+//         printf("SD logger: syncing CSV failed (%d)\r\n", (int)result);
+//         SetSdLcdError("SYNC", result);
+//         f_close(&logFile);
+//         vTaskDelete(NULL);
+//         return;
+//       }
+//       if (dbgOpen && f_sync(&dbgFile) != FR_OK)
+//       {
+//         dbgOpen = false;
+//       }
+
+//       rowsSinceSync = 0;
+//       dbgDirty = false;
+//       lastSync = now;
+//     }
+//   }
+// }
+
 static void vSdLoggerTask(void *pvParameters)
 {
   (void)pvParameters;
   static FIL logFile;
+  static FIL dbgFile;
+  static char chunk[128];                       /* debug drain buffer, off the stack */
   char logPath[sizeof(USERPath) + sizeof("LOG.CSV")];
   char row[CAN_LOG_ROW_SIZE + 2];
   FRESULT result;
   int pathLength;
+  bool dbgOpen = false;
+  bool dbgDirty = false;
 
   pathLength = snprintf(logPath, sizeof(logPath), "%sLOG.CSV", USERPath);
   if (pathLength < 0 || pathLength >= (int)sizeof(logPath))
@@ -276,6 +554,7 @@ static void vSdLoggerTask(void *pvParameters)
     return;
   }
 
+  /* ---- Mount ---- */
   SetSdLcdStatus("SD: MOUNTING");
   for (;;)
   {
@@ -284,26 +563,27 @@ static void vSdLoggerTask(void *pvParameters)
     {
       printf("SD logger: card mounted\r\n");
       SetSdLcdStatus("SD: MOUNTED");
-      printf("SD stack free: %lu words\r\n",
-       (unsigned long)uxTaskGetStackHighWaterMark(NULL));
       break;
     }
-
     printf("SD logger: mount failed (%d), retrying\r\n", (int)result);
     SetSdLcdError("MOUNT", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
-  //loads checkpoints from data.csv
-  FRESULT res = load_checkpoints("0:/data.csv");
-  if(res != FR_OK){
-    printf("Failed to load checkpoints from data.csv (err: %d)\r\n", res);
+
+  /* ---- Checkpoints ---- */
+  result = load_checkpoints("0:/data.csv");
+  if (result != FR_OK)
+  {
+    printf("Failed to load checkpoints from data.csv (err: %d)\r\n", (int)result);
     SetSdLcdStatus("SD: CP LOAD ERR");
     vTaskDelete(NULL);
     return;
   }
+  printf("SD stack free: %lu words\r\n",
+         (unsigned long)uxTaskGetStackHighWaterMark(NULL));
 
+  /* ---- Open CSV log ---- */
   SetSdLcdStatus("SD: OPENING FILE");
-  printf("sd opening file \r\n");
   for (;;)
   {
     result = f_open(&logFile, logPath, FA_OPEN_APPEND | FA_WRITE);
@@ -312,13 +592,18 @@ static void vSdLoggerTask(void *pvParameters)
       SetSdLcdStatus("SD: LOGGING");
       break;
     }
-
     printf("SD logger: opening %s failed (%d), retrying\r\n",
            logPath, (int)result);
     SetSdLcdError("OPEN", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
+  /* ---- Open debug log ---- */
+  dbgOpen = (f_open(&dbgFile, "0:/DEBUG1.TXT", FA_OPEN_APPEND | FA_WRITE) == FR_OK);
+  if (!dbgOpen) printf("SD logger: DEBUG.TXT open failed\r\n");
+  else          printf("\r\n===== BOOT =====\r\n");
+
+  /* ---- CSV header for a new file ---- */
   if (f_size(&logFile) == 0)
   {
     const char header[] = CAN_LOG_CSV_HEADER;
@@ -333,7 +618,6 @@ static void vSdLoggerTask(void *pvParameters)
       vTaskDelete(NULL);
       return;
     }
-
     result = f_sync(&logFile);
     if (result != FR_OK)
     {
@@ -345,11 +629,13 @@ static void vSdLoggerTask(void *pvParameters)
     }
   }
 
+  /* ---- Main loop ---- */
   uint32_t rowsSinceSync = 0;
   TickType_t lastSync = xTaskGetTickCount();
 
   for (;;)
   {
+    /* CAN rows -> LOG.CSV */
     if (CAN_Comm_ReadLogRow(row, pdMS_TO_TICKS(100)))
     {
       size_t rowLength = strlen(row);
@@ -367,16 +653,31 @@ static void vSdLoggerTask(void *pvParameters)
         vTaskDelete(NULL);
         return;
       }
-
       rowsSinceSync++;
-      //printf("SD logger: wrote CSV row (%u bytes)\r\n",
-      //       (unsigned)writeLength);
     }
 
+    /* printf ring buffer -> DEBUG.TXT */
+    if (dbgOpen)
+    {
+      size_t n;
+      while ((n = DbgLog_Read(chunk, sizeof(chunk))) > 0)
+      {
+        UINT bw = 0;
+        if (f_write(&dbgFile, chunk, (UINT)n, &bw) != FR_OK || bw != n)
+        {
+          dbgOpen = false;                     /* give up on debug log, keep CSV going */
+          printf("SD logger: DEBUG.TXT write failed\r\n");
+          break;
+        }
+        dbgDirty = true;
+      }
+    }
+
+    /* Periodic sync */
     TickType_t now = xTaskGetTickCount();
+    bool timeUp = (now - lastSync) >= pdMS_TO_TICKS(SD_LOG_SYNC_INTERVAL_MS);
     if (rowsSinceSync >= SD_LOG_SYNC_ROWS ||
-        (rowsSinceSync > 0 &&
-         now - lastSync >= pdMS_TO_TICKS(SD_LOG_SYNC_INTERVAL_MS)))
+        ((rowsSinceSync > 0 || dbgDirty) && timeUp))
     {
       result = f_sync(&logFile);
       if (result != FR_OK)
@@ -387,8 +688,12 @@ static void vSdLoggerTask(void *pvParameters)
         vTaskDelete(NULL);
         return;
       }
-
+      if (dbgOpen && f_sync(&dbgFile) != FR_OK)
+      {
+        dbgOpen = false;
+      }
       rowsSinceSync = 0;
+      dbgDirty = false;
       lastSync = now;
     }
   }
@@ -501,7 +806,16 @@ int main(void)
     Error_Handler();
   }
   CAN_Comm_SetLogQueue(canLogQueue);
-  lcdUpdateQueue = xQueueCreate(1, sizeof(LCD_Update));
+  lcdUpdateQueue = xQueueCreate(8, sizeof(LCD_Update));
+  
+  
+
+  if (lcdUpdateQueue == NULL)
+  {
+    printf("LCD update queue creation failed, free heap = %u\r\n",
+           (unsigned)xPortGetFreeHeapSize());
+    Error_Handler();
+  }
   if (lcdUpdateQueue == NULL)
   {
     printf("LCD update queue creation failed, free heap = %u\r\n",
@@ -511,7 +825,7 @@ int main(void)
 
   BaseType_t sdLoggerTaskStatus =
       xTaskCreate(vSdLoggerTask, "sdLogger", 1024, NULL,
-                  tskIDLE_PRIORITY + 1, &StartSdTask);
+                  tskIDLE_PRIORITY + 4, &StartSdTask);
   if (sdLoggerTaskStatus != pdPASS)
   {
     printf("SD logger task creation failed, free heap = %u\r\n",
@@ -983,7 +1297,9 @@ static void MX_GPIO_Init(void)
 PUTCHAR_PROTOTYPE
 {
   HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 0xFFFF);
+  DbgLog_PutChar((char)ch);
   return ch;
+
 }
 
 
