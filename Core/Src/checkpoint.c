@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ff.h"
+#include "LCD.h"
+#include "queue.h"
 
 typedef struct {
     double a;
@@ -113,12 +115,23 @@ void checkpoint_math(double lat, double lon, uint32_t elapsed_ms) {
                    (unsigned long)elapsed_ms,
                    (unsigned long)cp->exp_time,
                    (unsigned long)diff);
+            if (lcdUpdateQueue != NULL) {
+                LCD_Update update = {
+                    .type = LCD_UPDATE_CHECKPOINT,
+                    .data.checkpoint = {
+                        .checkpoint_idx = (uint32_t) s_current_cp,
+                        .delta_ms = diff
+                    }
+                };
+            xQueueSend(lcdUpdateQueue, &update, 0);
 
             s_current_cp = i + 1;
             break;
         }
     }
+    }
 }
+
 
 void reset_checkpoints(void) {
     s_current_cp = 0;

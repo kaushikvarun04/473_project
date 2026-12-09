@@ -4,6 +4,7 @@
 #include "stm32l4xx_hal.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include "CAN.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,26 @@ typedef struct {
     uint8_t displayControl;
 } LCD_Handle;
 
+typedef enum {
+    LCD_UPDATE_SD_STATUS,
+    LCD_UPDATE_CAN_MESSAGE,
+    LCD_UPDATE_CHECKPOINT
+} LCD_UpdateType;
+
+typedef struct {
+    LCD_UpdateType type;
+    union {
+        char sdStatus[21];
+        CAN_Message canMessage;
+        struct {
+            uint32_t checkpoint_idx;
+            int32_t delta_ms;
+        } checkpoint;
+    } data;
+} LCD_Update;
+
+extern QueueHandle_t lcdUpdateQueue;
+
 void LCD_Init(LCD_Handle *lcd, SPI_HandleTypeDef *hspi,
               GPIO_TypeDef *cs_port, uint16_t cs_pin,
               GPIO_TypeDef *rs_port, uint16_t rs_pin);
@@ -56,6 +77,8 @@ void LCD_DisplaySpeed(LCD_Handle *lcd, float speed_mph, bool has_fix);
 void LCD_DisplayTime(LCD_Handle *lcd, uint32_t seconds_since_midnight,
                      bool has_time);
 
+void LCD_DisplayCheckpointDelta(LCD_Handle *lcd, uint32_t checkpoint_idx,
+                                int32_t delta_ms, bool has_checkpoint);
 #ifdef __cplusplus
 }
 #endif

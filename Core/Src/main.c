@@ -101,7 +101,7 @@ uint8_t EndMSG[] = "Done! \r\n\r\n";
 TaskHandle_t StartSdTask = NULL;
 TaskHandle_t LCD_Task = NULL;
 TaskHandle_t ThrottleCanTask = NULL;
-static QueueHandle_t lcdUpdateQueue = NULL;
+QueueHandle_t lcdUpdateQueue = NULL;
 static QueueHandle_t canLogQueue = NULL;
 TaskHandle_t ServoTask = NULL;
 static StaticTask_t ServoTaskTCB;
@@ -109,21 +109,26 @@ static StackType_t ServoTaskStack[128];
 
 #define LCD_SD_STATUS_LENGTH (LCD_COLS + 1U)
 
-typedef enum
-{
-  LCD_UPDATE_CAN_MESSAGE,
-  LCD_UPDATE_SD_STATUS
-} LCD_UpdateType;
+// typedef enum
+// {
+//   LCD_UPDATE_CAN_MESSAGE,
+//   LCD_UPDATE_SD_STATUS,
+//   LCD_UPDATE_CHECKPOINT
+// } LCD_UpdateType;
 
-typedef struct
-{
-  LCD_UpdateType type;
-  union
-  {
-    CAN_Message canMessage;
-    char sdStatus[LCD_SD_STATUS_LENGTH];
-  } data;
-} LCD_Update;
+// typedef struct
+// {
+//   LCD_UpdateType type;
+//   union
+//   {
+//     CAN_Message canMessage;
+//     char sdStatus[LCD_SD_STATUS_LENGTH];
+//     struct {
+//             uint32_t checkpoint_idx;
+//             int32_t delta_ms;   // positive = ahead of expected time, negative = behind
+//         } checkpoint;
+//   } data;
+// } LCD_Update;
 
 static void SetSdLcdStatus(const char *status)
 {
@@ -156,9 +161,44 @@ static void vLCD_Task(void *pvParameters)
   {
     if (xQueueReceive(lcdUpdateQueue, &update, portMAX_DELAY) == pdPASS)
     {
+      printf("LCD task received update of type %d\r\n", (int)update.type);
       if (update.type == LCD_UPDATE_SD_STATUS)
       {
         LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
+        printf("LCD SD status: %s\r\n", update.data.sdStatus);
+      }
+      // else if(update.type == LCD_UPDATE_CHECKPOINT)
+      // {
+      //   LCD_DisplayCheckpointDelta(&lcd, update.data.checkpoint.checkpoint_idx,
+      //                              update.data.checkpoint.delta_ms, true);
+      // }
+      else if (update.type == LCD_UPDATE_CAN_MESSAGE)
+      {
+        CAN_Message *message = &update.data.canMessage;
+        uint64_t raw_data = CAN_Message_ToU64(message);
+        if (message->id == 0x007u)
+        {
+          bool has_fix = extract_bits(raw_data, 0, 1) != 0;
+          float speed_mph =
+              (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
+          LCD_DisplaySpeed(&lcd, speed_mph, has_fix);
+        }
+        else if (message->id == 0x002u)
+        {
+          bool has_time = extract_bits(raw_data, 0, 1) != 0;
+          if (has_time)
+          {
+            uint64_t unix_time_ms = (uint64_t)(TIME_OFFSET * 1000.0) +
+                                    extract_bits(raw_data, 8, 40);
+            uint32_t seconds_since_midnight =
+                (uint32_t)((unix_time_ms / 1000u) % 86400u);
+            LCD_DisplayTime(&lcd, seconds_since_midnight, true);
+          }
+          else
+          {
+            LCD_DisplayTime(&lcd, 0, false);
+          }
+        }
       }
       else if (update.type == LCD_UPDATE_CAN_MESSAGE)
       {
@@ -215,6 +255,7 @@ static void vCAN_RxTask(void *pvParameters)
         xQueueOverwrite(lcdUpdateQueue, &update);
       }
       handle_message(&message);
+      printf("CAN RX task handled message \r\n");
       /* The raw CAN_Message is also the record to pass to a future SD logger. */
     }
 
@@ -262,12 +303,12 @@ static void vSdLoggerTask(void *pvParameters)
 {
   (void)pvParameters;
   static FIL logFile;
-  char logPath[sizeof(USERPath) + sizeof("LOG.CSV")];
+  char logPath[sizeof(USERPath) + sizeof("LOG1.CSV")];
   char row[CAN_LOG_ROW_SIZE + 2];
   FRESULT result;
   int pathLength;
 
-  pathLength = snprintf(logPath, sizeof(logPath), "%sLOG.CSV", USERPath);
+  pathLength = snprintf(logPath, sizeof(logPath), "%sLOG1.CSV", USERPath);
   if (pathLength < 0 || pathLength >= (int)sizeof(logPath))
   {
     printf("SD logger: CSV path is too long\r\n");
@@ -288,7 +329,7 @@ static void vSdLoggerTask(void *pvParameters)
     }
 
     printf("SD logger: mount failed (%d), retrying\r\n", (int)result);
-    SetSdLcdError("MOUNT", result);
+    // SetSdLcdError("MOUNT", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
   //loads checkpoints from checkpoints.csv
@@ -296,8 +337,8 @@ static void vSdLoggerTask(void *pvParameters)
   if(res != FR_OK){
     printf("Failed to load checkpoints from checkpoints.csv (err: %d)\r\n", res);
     SetSdLcdStatus("SD: CP LOAD ERR");
-    vTaskDelete(NULL);
-    return;
+    // vTaskDelete(NULL);
+    // return;
   }
 
   SetSdLcdStatus("SD: OPENING FILE");
@@ -312,7 +353,7 @@ static void vSdLoggerTask(void *pvParameters)
 
     printf("SD logger: opening %s failed (%d), retrying\r\n",
            logPath, (int)result);
-    SetSdLcdError("OPEN", result);
+    // SetSdLcdError("OPEN", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
@@ -325,7 +366,7 @@ static void vSdLoggerTask(void *pvParameters)
     {
       printf("SD logger: writing CSV header failed (%d, %u bytes)\r\n",
              (int)result, (unsigned)bytesWritten);
-      SetSdLcdError("WRITE", result);
+      // SetSdLcdError("WRITE", result);
       f_close(&logFile);
       vTaskDelete(NULL);
       return;
@@ -335,7 +376,7 @@ static void vSdLoggerTask(void *pvParameters)
     if (result != FR_OK)
     {
       printf("SD logger: syncing CSV header failed (%d)\r\n", (int)result);
-      SetSdLcdError("SYNC", result);
+      // SetSdLcdError("SYNC", result);
       f_close(&logFile);
       vTaskDelete(NULL);
       return;
@@ -359,7 +400,7 @@ static void vSdLoggerTask(void *pvParameters)
       {
         printf("SD logger: writing CSV row failed (%d, %u/%u bytes)\r\n",
                (int)result, (unsigned)bytesWritten, (unsigned)writeLength);
-        SetSdLcdError("WRITE", result);
+        // SetSdLcdError("WRITE", result);
         f_close(&logFile);
         vTaskDelete(NULL);
         return;
@@ -379,7 +420,7 @@ static void vSdLoggerTask(void *pvParameters)
       if (result != FR_OK)
       {
         printf("SD logger: syncing CSV failed (%d)\r\n", (int)result);
-        SetSdLcdError("SYNC", result);
+        // SetSdLcdError("SYNC", result);
         f_close(&logFile);
         vTaskDelete(NULL);
         return;
@@ -515,13 +556,6 @@ int main(void)
            (unsigned)xPortGetFreeHeapSize());
     Error_Handler();
   }
-  BaseType_t okLCD = xTaskCreate(vLCD_Task, "LCD", 256, NULL, 5 , &LCD_Task);
-    if (okLCD != pdPASS)
-  {
-    printf("LCD task create failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
-    Error_Handler();
-  }
-
 
   BaseType_t canRxTaskStatus =
       xTaskCreate(vCAN_RxTask, "canrx", 1028, NULL,
@@ -554,6 +588,12 @@ int main(void)
       Error_Handler();
     }
 
+    BaseType_t okLCD = xTaskCreate(vLCD_Task, "LCD", 256, NULL, 5 , &LCD_Task);
+    if (okLCD != pdPASS)
+  {
+    printf("LCD task create failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
+    Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -783,7 +823,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
   hspi1.Init.CRCPolynomial = 7;
   hspi1.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
-  hspi1.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  hspi1.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
   if (HAL_SPI_Init(&hspi1) != HAL_OK)
   {
     Error_Handler();

@@ -169,3 +169,31 @@ void LCD_DisplayTime(LCD_Handle *lcd, uint32_t seconds_since_midnight,
              (unsigned long)seconds);
     LCD_PrintLinePadded(lcd, 2, buf);
 }
+
+void LCD_DisplayCheckpointDelta(LCD_Handle *lcd, uint32_t checkpoint_idx,
+                                int32_t delta_ms, bool has_checkpoint)
+{
+    if (!has_checkpoint) {
+        LCD_PrintLinePadded(lcd, 3, "CP: WAITING");
+        return;
+    }
+
+    const char *state = (delta_ms >= 0) ? "AHEAD" : "BEHIND";
+    char sign = (delta_ms >= 0) ? '+' : '-';
+    //REVIEW THIS CODE PLEASE
+    uint32_t abs_ms = (delta_ms >= 0)
+                          ? (uint32_t)delta_ms
+                          : (uint32_t)(-(int64_t)delta_ms);
+
+    uint32_t total_sec = (abs_ms + 500u) / 1000u;
+
+    char buf[21];
+    // Formats as e.g. "CP02 AHEAD +1s" or "CP02 BEHIND -12s"
+    snprintf(buf, sizeof(buf), "CP%02lu %s %c%lus",
+             (unsigned long)checkpoint_idx,
+             state,
+             sign,
+             (unsigned long)total_sec);
+
+    LCD_PrintLinePadded(lcd, 3, buf);
+}
