@@ -161,88 +161,209 @@ static void SetSdLcdError(const char *operation, FRESULT result)
   SetSdLcdStatus(status);
 }
 
+#define GPS_FIX_TIMEOUT_MS  1500u   /* no fix message this long = GPS gone */
+#define OLD_SPEED_HOLD_MS   5000u
+#define WHEEL_MAX_AGE_MS    300u
+#define SPEED_REDRAW_MS     200u
+
+/* Average mph of all wheels reporting recently */
+static bool GetWheelMph(float *mph)
+{
+  static const uint8_t wheels[] = {0, 1, 2, 3};
+  float sum = 0.0f;
+  int n = 0;
+  WheelData w;
+  for (unsigned i = 0; i < sizeof wheels; i++) {
+    if (CAN_GetWheel(wheels[i], WHEEL_MAX_AGE_MS, &w)) {
+      sum += w.mph_filt;
+      n++;
+    }
+  }
+  if (n == 0) return false;
+  *mph = sum / (float)n;
+  return true;
+}
+
+
+// static void vLCD_Task(void *pvParameters)
+// {
+//   (void)pvParameters;
+//   static LCD_Handle lcd;
+//   LCD_Update update;
+
+//   LCD_Init(&lcd, &hspi3, GPIOB, GPIO_PIN_4, GPIOB, GPIO_PIN_6);
+//   LCD_DisplaySpeed(&lcd, 0.0f, 2);
+//   LCD_DisplayTime(&lcd, 0, false);
+//   LCD_PrintLinePadded(&lcd, 3, "SD: STARTING");
+//   bool hasSpeed = false;
+//   bool has_fix = false;
+//   uint32_t last_GPSLock = 0;
+//   float last_speed = 0.0f;
+//   //lcdUpdateQueue = xQueueCreate(8, sizeof(LCD_Update));
+//   for (;;)
+//   {
+//     if (xQueueReceive(lcdUpdateQueue, &update, portMAX_DELAY) == pdPASS)
+//     {
+//       // if (update.type == LCD_UPDATE_SD_STATUS)
+//       // {
+//       //   LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
+//       // }
+//       if(update.type == LCD_UPDATE_CHECKPOINT)
+//       {
+//         printf("inside checkpoint update\r\n");
+//         LCD_DisplayCheckpointDelta(&lcd, update.data.checkpoint.checkpoint_idx, update.data.checkpoint.delta_ms, true);
+//       }
+//       else if (update.type == LCD_UPDATE_CAN_MESSAGE)
+//       {
+//         CAN_Message *message = &update.data.canMessage;
+//         uint64_t raw_data = CAN_Message_ToU64(message);
+//         uint32_t base_id = message->id & 0xFFFFFFC0;
+//         printf("LCD task received CAN message: ID=0x%X, extended=%d, DLC=%d\r\n",
+//                (unsigned)message->id, (int)message->is_extended,
+//                (int)message->dlc);
+//         if(!has_fix && message->is_extended && base_id == 117815488u){
+//           // float vel   = extract_float32(raw_data, 32);
+//           // if(vel > 0.0f){
+//           //   LCD_DisplaySpeed(&lcd, vel, 3);
+//           // }
+//           WheelData w;
+//           printf("HELLO Checking wheel data for node 3\r\n");
+//           if (CAN_GetWheel(3, 300, &w)) {
+//               LCD_DisplaySpeed(&lcd, w.mph_filt, 3);   /* state 3 = RPM-derived speed */
+//           }
+//         }
+//         if (message->id == 0x007u)
+//         {
+//           // printf("GPS speed message received\r\n");
+//           has_fix = extract_bits(raw_data, 0, 1) != 0;
+
+//           float speed_mph =
+//               (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
+//           last_speed = speed_mph;
+//           if(has_fix){
+//             last_GPSLock = HAL_GetTick();
+//           }
+//           if(!has_fix && (HAL_GetTick() - last_GPSLock < 5000)){
+//             speed_mph = last_speed;
+//             LCD_DisplaySpeed(&lcd, speed_mph, 1);
+//           }else if(!has_fix && (HAL_GetTick() - last_GPSLock >= 5000)){
+//             LCD_DisplaySpeed(&lcd, speed_mph, 2);
+//             hasSpeed = false;
+//           }else{
+//             LCD_DisplaySpeed(&lcd, speed_mph, 0);
+//           }
+//           if(has_fix && !hasSpeed){
+//             hasSpeed = true;
+//           }
+//         }
+//         else if (message->id == 0x002u)
+//         {
+//           bool has_time = extract_bits(raw_data, 0, 1) != 0;
+//           if (has_time)
+//           {
+//             uint64_t unix_time_ms = (uint64_t)(TIME_OFFSET * 1000.0) +
+//                                     extract_bits(raw_data, 8, 40);
+//             uint32_t seconds_since_midnight =
+//                 (uint32_t)((unix_time_ms / 1000u) % 86400u);
+//             LCD_DisplayTime(&lcd, seconds_since_midnight, true);
+//           }
+//           else
+//           {
+//             LCD_DisplayTime(&lcd, 0, false);
+//           }
+//         }
+//       }
+//     }
+//   }
+// }
+
 static void vLCD_Task(void *pvParameters)
 {
   (void)pvParameters;
   static LCD_Handle lcd;
   LCD_Update update;
 
+  float    gps_speed      = 0.0f;
+  float    last_good_gps  = 0.0f;
+  bool     gps_fix        = false;
+  bool     ever_fixed     = false;
+  uint32_t last_fix_tick  = 0;
+
+  int      shown_state    = -1;
+  int32_t  shown_tenths   = -1;
+  uint32_t last_draw      = 0;
+
   LCD_Init(&lcd, &hspi3, GPIOB, GPIO_PIN_4, GPIOB, GPIO_PIN_6);
-  LCD_DisplaySpeed(&lcd, 0.0f, false);
+  LCD_DisplaySpeed(&lcd, 0.0f, 2);            /* SPEED: WAITING */
   LCD_DisplayTime(&lcd, 0, false);
   LCD_PrintLinePadded(&lcd, 3, "SD: STARTING");
-  bool hasSpeed = false;
-  bool has_fix = false;
-  uint32_t last_GPSLock = 0;
-  float last_speed = 0.0f;
-  //lcdUpdateQueue = xQueueCreate(8, sizeof(LCD_Update));
+
   for (;;)
   {
-    if (xQueueReceive(lcdUpdateQueue, &update, portMAX_DELAY) == pdPASS)
+    /* Wake on a message, or at least every 100 ms */
+    if (xQueueReceive(lcdUpdateQueue, &update, pdMS_TO_TICKS(100)) == pdPASS)
     {
-      // if (update.type == LCD_UPDATE_SD_STATUS)
-      // {
-      //   LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
-      // }
-      if(update.type == LCD_UPDATE_CHECKPOINT)
+      if (update.type == LCD_UPDATE_CHECKPOINT)
       {
-        printf("inside checkpoint update\r\n");
-        LCD_DisplayCheckpointDelta(&lcd, update.data.checkpoint.checkpoint_idx, update.data.checkpoint.delta_ms, true);
+        LCD_DisplayCheckpointDelta(&lcd, update.data.checkpoint.checkpoint_idx,
+                                   update.data.checkpoint.delta_ms, true);
       }
       else if (update.type == LCD_UPDATE_CAN_MESSAGE)
       {
         CAN_Message *message = &update.data.canMessage;
         uint64_t raw_data = CAN_Message_ToU64(message);
-        uint32_t base_id = message->id & 0xFFFFFFC0;
 
-        if(!has_fix && message->is_extended && base_id == 117815552){
-          float vel   = extract_float32(raw_data, 32);
-          if(vel > 0.0f){
-            LCD_DisplaySpeed(&lcd, vel, 3);
-          }
-
-        }
-        if (message->id == 0x007u)
+        if (message->id == 0x007u)            /* GPS speed: just record state */
         {
-          // printf("GPS speed message received\r\n");
-          has_fix = extract_bits(raw_data, 0, 1) != 0;
-
-          float speed_mph =
-              (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
-          last_speed = speed_mph;
-          if(has_fix){
-            last_GPSLock = HAL_GetTick();
-          }
-          if(!has_fix && (HAL_GetTick() - last_GPSLock < 5000)){
-            speed_mph = last_speed;
-            LCD_DisplaySpeed(&lcd, speed_mph, 1);
-          }else if(!has_fix && (HAL_GetTick() - last_GPSLock >= 5000)){
-            LCD_DisplaySpeed(&lcd, speed_mph, 2);
-            hasSpeed = false;
-          }else{
-            LCD_DisplaySpeed(&lcd, speed_mph, 0);
-          }
-          if(has_fix && !hasSpeed){
-            hasSpeed = true;
+          gps_fix   = extract_bits(raw_data, 0, 1) != 0;
+          gps_speed = (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
+          if (gps_fix) {
+            last_good_gps = gps_speed;
+            last_fix_tick = HAL_GetTick();
+            ever_fixed    = true;
           }
         }
-        else if (message->id == 0x002u)
+        else if (message->id == 0x002u)       /* GPS time */
         {
           bool has_time = extract_bits(raw_data, 0, 1) != 0;
-          if (has_time)
-          {
+          if (has_time) {
             uint64_t unix_time_ms = (uint64_t)(TIME_OFFSET * 1000.0) +
                                     extract_bits(raw_data, 8, 40);
-            uint32_t seconds_since_midnight =
-                (uint32_t)((unix_time_ms / 1000u) % 86400u);
-            LCD_DisplayTime(&lcd, seconds_since_midnight, true);
-          }
-          else
-          {
+            LCD_DisplayTime(&lcd, (uint32_t)((unix_time_ms / 1000u) % 86400u), true);
+          } else {
             LCD_DisplayTime(&lcd, 0, false);
           }
         }
       }
+    }
+
+    /* Pick the speed source, at most every 200 ms */
+    uint32_t now = HAL_GetTick();
+    if (now - last_draw < SPEED_REDRAW_MS) continue;
+    last_draw = now;
+
+    bool  fix_fresh = ever_fixed && gps_fix &&
+                      (now - last_fix_tick) < GPS_FIX_TIMEOUT_MS;
+    float wheel_mph;
+    float spd = 0.0f;
+    int   state;
+
+    if (fix_fresh) {
+      state = 0; spd = gps_speed;                          /* GPS */
+    } else if (GetWheelMph(&wheel_mph)) {
+      state = 3; spd = wheel_mph;                          /* wheels */
+    } else if (ever_fixed && (now - last_fix_tick) < OLD_SPEED_HOLD_MS) {
+      state = 1; spd = last_good_gps;                      /* stale GPS */
+    } else {
+      state = 2;                                           /* waiting */
+    }
+
+    /* Redraw only when the visible value changes */
+    int32_t tenths = (int32_t)(spd * 10.0f + 0.5f);
+    if (state != shown_state || tenths != shown_tenths) {
+      LCD_DisplaySpeed(&lcd, spd, state);
+      shown_state  = state;
+      shown_tenths = tenths;
     }
   }
 }
@@ -538,14 +659,14 @@ static void vSdLoggerTask(void *pvParameters)
   static FIL logFile;
   static FIL dbgFile;
   static char chunk[128];                       /* debug drain buffer, off the stack */
-  char logPath[sizeof(USERPath) + sizeof("LOG.CSV")];
+  char logPath[sizeof(USERPath) + sizeof("LOG1.CSV")];
   char row[CAN_LOG_ROW_SIZE + 2];
   FRESULT result;
   int pathLength;
   bool dbgOpen = false;
   bool dbgDirty = false;
 
-  pathLength = snprintf(logPath, sizeof(logPath), "%sLOG.CSV", USERPath);
+  pathLength = snprintf(logPath, sizeof(logPath), "%sLOG1.CSV", USERPath);
   if (pathLength < 0 || pathLength >= (int)sizeof(logPath))
   {
     printf("SD logger: CSV path is too long\r\n");
@@ -565,7 +686,7 @@ static void vSdLoggerTask(void *pvParameters)
       SetSdLcdStatus("SD: MOUNTED");
       break;
     }
-    printf("SD logger: mount failed (%d), retrying\r\n", (int)result);
+    printf("%lu SD logger: mount failed (%d), retrying\r\n", (unsigned long)HAL_GetTick(), (int)result);
     SetSdLcdError("MOUNT", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -574,7 +695,7 @@ static void vSdLoggerTask(void *pvParameters)
   result = load_checkpoints("0:/data.csv");
   if (result != FR_OK)
   {
-    printf("Failed to load checkpoints from data.csv (err: %d)\r\n", (int)result);
+    printf("%lu Failed to load checkpoints from data.csv (err: %d)\r\n", (unsigned long)HAL_GetTick(), (int)result);
     SetSdLcdStatus("SD: CP LOAD ERR");
     vTaskDelete(NULL);
     return;
@@ -592,15 +713,15 @@ static void vSdLoggerTask(void *pvParameters)
       SetSdLcdStatus("SD: LOGGING");
       break;
     }
-    printf("SD logger: opening %s failed (%d), retrying\r\n",
-           logPath, (int)result);
+    printf("%lu SD logger: opening %s failed (%d), retrying\r\n",
+           (unsigned long)HAL_GetTick(), logPath, (int)result);
     SetSdLcdError("OPEN", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
   /* ---- Open debug log ---- */
-  dbgOpen = (f_open(&dbgFile, "0:/DEBUG1.TXT", FA_OPEN_APPEND | FA_WRITE) == FR_OK);
-  if (!dbgOpen) printf("SD logger: DEBUG.TXT open failed\r\n");
+  dbgOpen = (f_open(&dbgFile, "0:/DEBUG2.TXT", FA_OPEN_APPEND | FA_WRITE) == FR_OK);
+  if (!dbgOpen) printf("%lu SD logger: DEBUG2.TXT open failed\r\n", (unsigned long)HAL_GetTick());
   else          printf("\r\n===== BOOT =====\r\n");
 
   /* ---- CSV header for a new file ---- */
@@ -611,8 +732,8 @@ static void vSdLoggerTask(void *pvParameters)
     result = f_write(&logFile, header, sizeof(header) - 1, &bytesWritten);
     if (result != FR_OK || bytesWritten != sizeof(header) - 1)
     {
-      printf("SD logger: writing CSV header failed (%d, %u bytes)\r\n",
-             (int)result, (unsigned)bytesWritten);
+      printf("%lu SD logger: writing CSV header failed (%d, %u bytes)\r\n",
+             (unsigned long)HAL_GetTick(), (int)result, (unsigned)bytesWritten);
       SetSdLcdError("WRITE", result);
       f_close(&logFile);
       vTaskDelete(NULL);
@@ -621,7 +742,7 @@ static void vSdLoggerTask(void *pvParameters)
     result = f_sync(&logFile);
     if (result != FR_OK)
     {
-      printf("SD logger: syncing CSV header failed (%d)\r\n", (int)result);
+      printf("%lu SD logger: syncing CSV header failed (%d)\r\n", (unsigned long)HAL_GetTick(), (int)result);
       SetSdLcdError("SYNC", result);
       f_close(&logFile);
       vTaskDelete(NULL);
@@ -646,8 +767,8 @@ static void vSdLoggerTask(void *pvParameters)
       result = f_write(&logFile, row, writeLength, &bytesWritten);
       if (result != FR_OK || bytesWritten != writeLength)
       {
-        printf("SD logger: writing CSV row failed (%d, %u/%u bytes)\r\n",
-               (int)result, (unsigned)bytesWritten, (unsigned)writeLength);
+        printf("%lu SD logger: writing CSV row failed (%d, %u/%u bytes)\r\n",
+               (unsigned long)HAL_GetTick(), (int)result, (unsigned)bytesWritten, (unsigned)writeLength);
         SetSdLcdError("WRITE", result);
         f_close(&logFile);
         vTaskDelete(NULL);
@@ -666,7 +787,7 @@ static void vSdLoggerTask(void *pvParameters)
         if (f_write(&dbgFile, chunk, (UINT)n, &bw) != FR_OK || bw != n)
         {
           dbgOpen = false;                     /* give up on debug log, keep CSV going */
-          printf("SD logger: DEBUG.TXT write failed\r\n");
+          printf("%lu SD logger: DEBUG.TXT write failed\r\n", (unsigned long)HAL_GetTick());
           break;
         }
         dbgDirty = true;
@@ -682,7 +803,7 @@ static void vSdLoggerTask(void *pvParameters)
       result = f_sync(&logFile);
       if (result != FR_OK)
       {
-        printf("SD logger: syncing CSV failed (%d)\r\n", (int)result);
+        printf("%lu SD logger: syncing CSV failed (%d)\r\n", (unsigned long)HAL_GetTick(), (int)result);
         SetSdLcdError("SYNC", result);
         f_close(&logFile);
         vTaskDelete(NULL);
@@ -788,6 +909,7 @@ int main(void)
   MX_TIM2_Init();
   MX_SPI3_Init();
   MX_USART2_UART_Init();
+  HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
   //1750 right end
   //1500 middle
   //1200 left end
@@ -801,8 +923,8 @@ int main(void)
   canLogQueue = xQueueCreate(CAN_LOG_QUEUE_LENGTH, CAN_LOG_ROW_SIZE);
   if (canLogQueue == NULL)
   {
-    printf("CAN log queue creation failed, free heap = %u\r\n",
-           (unsigned)xPortGetFreeHeapSize());
+    printf("%lu CAN log queue creation failed, free heap = %u\r\n",
+           (unsigned long)HAL_GetTick(), (unsigned)xPortGetFreeHeapSize());
     Error_Handler();
   }
   CAN_Comm_SetLogQueue(canLogQueue);
@@ -1020,7 +1142,7 @@ static void MX_ADC1_Init(void)
   */
   sConfig.Channel = ADC_CHANNEL_5;
   sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+    sConfig.SamplingTime = ADC_SAMPLETIME_247CYCLES_5;   /* was 2CYCLES_5 */
   sConfig.SingleDiff = ADC_SINGLE_ENDED;
   sConfig.OffsetNumber = ADC_OFFSET_NONE;
   sConfig.Offset = 0;

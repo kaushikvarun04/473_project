@@ -23,8 +23,101 @@ static volatile uint32_t log_queue_drop_count = 0;
 
 static TaskHandle_t rx_task = NULL;
 static QueueHandle_t log_queue = NULL;
-bool first = true;  /* used for checkpoint math */
-uint32_t zero_time = 0;  /* used for checkpoint math */
+static bool     first = true;      /* checkpoint timing */
+static uint32_t zero_time = 0;
+
+/* forward declarations: defined further down */
+static void queue_log_row(const char *format, ...);
+static void format_float_milli(char *out, size_t out_size, float value);
+
+#define WHEEL_NODE_MAX     64u
+#define RPM_WINDOW_MS      100u
+#define RPM_ALPHA          0.3f
+#define ANGLE_FULL_REV     1.0f      /* 1.0 if angle is 0..1 rot, 1000.0 if 0..1000 mrot */
+#define ENC_TO_WHEEL       1.0f      /* encoder revs per wheel rev */
+#define WHEEL_DIAMETER_IN  10.8f
+#define WHEEL_CIRC_M       (3.14159265f * WHEEL_DIAMETER_IN * 0.0254f)
+#define RPM_TO_MPH         (3.14159265f * WHEEL_DIAMETER_IN * 60.0f / 63360.0f)
+
+static const int8_t s_wheel_dir[WHEEL_NODE_MAX] = {
+    [0] =  1,   /* left  */
+    [1] = -1,   /* right */
+    [2] =  1,   /* left  */
+    [3] = -1,   /* right */
+};
+
+static WheelData s_wheels[WHEEL_NODE_MAX];
+
+/* unwrap/window state: only touched by the CAN RX task */
+static float    s_last_angle[WHEEL_NODE_MAX];
+static bool     s_have_angle[WHEEL_NODE_MAX];
+static float    s_win_revs[WHEEL_NODE_MAX];
+static uint32_t s_win_start[WHEEL_NODE_MAX];
+
+static void wheel_update(uint8_t node, float ang, uint32_t now)
+{
+    if (node >= WHEEL_NODE_MAX || s_wheel_dir[node] == 0) return;
+
+    if (!s_have_angle[node]) {
+        s_last_angle[node] = ang;
+        s_win_start[node]  = now;
+        s_win_revs[node]   = 0.0f;
+        s_have_angle[node] = true;
+        return;
+    }
+
+    /* unwrap across the 0/1 boundary */
+    float d = ang - s_last_angle[node];
+    if (d >  0.5f) d -= 1.0f;
+    else if (d < -0.5f) d += 1.0f;
+    s_last_angle[node] = ang;
+    d *= (float)s_wheel_dir[node] / ENC_TO_WHEEL;   /* forward = positive */
+
+    s_win_revs[node] += d;
+
+    taskENTER_CRITICAL();
+    s_wheels[node].total_revs += d;
+    s_wheels[node].distance_m  = (float)(s_wheels[node].total_revs * WHEEL_CIRC_M);
+    taskEXIT_CRITICAL();
+
+    uint32_t dt = now - s_win_start[node];
+    if (dt < RPM_WINDOW_MS) return;
+
+    float rpm = s_win_revs[node] * 60000.0f / (float)dt;
+    s_win_revs[node]  = 0.0f;
+    s_win_start[node] = now;
+
+    taskENTER_CRITICAL();
+    WheelData *w   = &s_wheels[node];
+    w->rpm         = rpm;
+    w->rpm_filt   += RPM_ALPHA * (rpm - w->rpm_filt);
+    w->mph         = rpm         * RPM_TO_MPH;
+    w->mph_filt    = w->rpm_filt * RPM_TO_MPH;
+    w->last_update = now;
+    WheelData snap = *w;
+    taskEXIT_CRITICAL();
+    // printf("%lu WHEEL %u: rpm=%.1f filt=%.1f mph=%.2f filt=%.2f dist_m=%.2f\r\n",
+    //        (unsigned long)now, (unsigned)node, snap.rpm, snap.rpm_filt, snap.mph, snap.mph_filt, snap.distance_m);
+    char rpm_txt[16], mph_txt[16], dist_txt[16];
+    format_float_milli(rpm_txt,  sizeof rpm_txt,  snap.rpm);
+    format_float_milli(mph_txt,  sizeof mph_txt,  snap.mph);
+    format_float_milli(dist_txt, sizeof dist_txt, snap.distance_m);
+    queue_log_row("%lu,WHEEL,%u,ENCODER,%s, NODE, %u, RPM,%s, MPH,%s, DIST_M,%s",
+                  (unsigned long)now, (unsigned)node, (unsigned)node, rpm_txt, mph_txt, dist_txt);
+
+}
+
+bool CAN_GetWheel(uint8_t node_id, uint32_t max_age_ms, WheelData *out)
+{
+    if (node_id >= WHEEL_NODE_MAX || out == NULL) return false;
+    taskENTER_CRITICAL();
+    WheelData w = s_wheels[node_id];
+    taskEXIT_CRITICAL();
+    if (w.last_update == 0 || (HAL_GetTick() - w.last_update) > max_age_ms)
+        return false;
+    *out = w;
+    return true;
+}
 
 #define ENCODER_DEBUG_PRINT_INTERVAL_MS 250U
 
@@ -184,6 +277,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
         }
 
         CAN_Message *slot = &can_queue[write_index];
+        slot->rx_tick = HAL_GetTick();
         uint8_t len = (hdr.DLC > 8) ? 8 : (uint8_t)hdr.DLC;
 
         memset(slot->data, 0, sizeof slot->data);
@@ -388,85 +482,23 @@ float readTempC(int adc)
 
 
 void handle_message(const CAN_Message *msg)
-{   
-    //printf("Message Received!\n");
+{
     uint64_t raw_data = CAN_Message_ToU64(msg);
 
     if (msg->is_extended)
     {
-        uint32_t base_id = msg->id & 0xFFFFFFC0;
-        uint8_t  node_id = msg->id & 0x3F;
+        uint32_t base_id = msg->id & 0xFFFFFFC0u;
+        uint8_t  node_id = msg->id & 0x3Fu;
 
-        if (node_id == 1) return;   /* you were ignoring node 1 in every case */
-
-        switch (base_id)
+        if (base_id == 117815424u)       /* PERIODIC_FRAME_2: angle */
         {
-        case 117815424: { /* PERIODIC_FRAME_2 */
-            float raw_angle = extract_float32(raw_data, 0);
-            float angle     = extract_float32(raw_data, 32);
-            char raw_angle_text[16];
-            char angle_text[16];
-            format_float_milli(raw_angle_text, sizeof raw_angle_text, raw_angle);
-            format_float_milli(angle_text, sizeof angle_text, angle);
-            queue_log_row("%lu,EXT,0x%08lX,PERIODIC_FRAME_2,1,%u,raw_angle_mrot,%s,angle_mrot,%s",
-                          (unsigned long)HAL_GetTick(),
-                          (unsigned long)msg->id, (unsigned)node_id,
-                          raw_angle_text, angle_text);
-            // if (encoder_debug_print_due(0))
-            // {
-            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F2 "
-            //            "raw_angle=%s mrot angle=%s mrot\r\n",
-            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
-            //            (unsigned long)msg->id, raw_angle_text, angle_text);
-            // }
-            break;
+            float ang = extract_float32(raw_data, 32) / ANGLE_FULL_REV;
+            wheel_update(node_id, ang, msg->rx_tick);
         }
-        case 117815488: { /* PERIODIC_FRAME_3 */
-            uint32_t ts = (uint32_t)extract_bits(raw_data, 0, 32);
-            float pos   = extract_float32(raw_data, 32);
-            char position_text[16];
-            format_float_milli(position_text, sizeof position_text, pos);
-            queue_log_row("%lu,EXT,0x%08lX,PERIODIC_FRAME_3,1,%u,"
-                          "device_time_ms,%lu,position_mrot,%s",
-                          (unsigned long)HAL_GetTick(),
-                          (unsigned long)msg->id, (unsigned)node_id,
-                          (unsigned long)ts, position_text);
-            // if (encoder_debug_print_due(1))
-            // {
-            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F3 "
-            //            "device_time_ms=%lu position=%s mrot\r\n",
-            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
-            //            (unsigned long)msg->id, (unsigned long)ts,
-            //            position_text);
-            // }
-            break;
-        }
-        case 117815552: { /* PERIODIC_FRAME_4 */
-            uint32_t ts = (uint32_t)extract_bits(raw_data, 0, 32);
-            float vel   = extract_float32(raw_data, 32);
-            char velocity_text[16];
-            format_float_milli(velocity_text, sizeof velocity_text, vel);
-            queue_log_row("%lu,EXT,0x%08lX,PERIODIC_FRAME_4,1,%u,"
-                          "device_time_ms,%lu,velocity_mrpm,%s",
-                          (unsigned long)HAL_GetTick(),
-                          (unsigned long)msg->id, (unsigned)node_id,
-                          (unsigned long)ts, velocity_text);
-            // if (encoder_debug_print_due(2))
-            // {
-            //     printf("Encoder RX uptime=%lu ms node=%u ID=0x%08lX F4 "
-            //            "device_time_ms=%lu velocity=%s mRPM\r\n",
-            //            (unsigned long)HAL_GetTick(), (unsigned)node_id,
-            //            (unsigned long)msg->id, (unsigned long)ts,
-            //            velocity_text);
-            // }
-            break;
-        }
-        default: break;
-        }
-        return;
+        return;                           /* all other extended frames ignored */
     }
 
-    /* Standard IDs: check the valid bit and decode in the same case */
+    /* Standard IDs */
     switch (msg->id)
     {
     case 0x300: /*throttle*/
@@ -504,7 +536,7 @@ void handle_message(const CAN_Message *msg)
         break;
 
     case 0x003: /* GPS position */
-        if (extract_bits(raw_data, 0, 1) || true) {
+        if (extract_bits(raw_data, 0, 1) ) {
             int32_t lat_microdegrees =
                 (int32_t)extract_bits(raw_data, 1, 28) +
                 (int32_t)(LAT_OFFSET * 1000000.0);
@@ -548,7 +580,7 @@ void handle_message(const CAN_Message *msg)
             queue_log_row("%lu,STD,0x007,GPS_SPEED,1,-,"
                           "speed_scaled,%s,,",
                           (unsigned long)HAL_GetTick(), speed_text);
-            printf("1GPS current speed: %s\r\n", speed_text);
+            // printf("1GPS current speed: %s\r\n", speed_text);
             // LCD_DisplaySpeed(&lcd, speed_text, true);
 
         } else {

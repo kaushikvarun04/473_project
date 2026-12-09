@@ -19,7 +19,7 @@
 #define CAN_LOG_ROW_SIZE 128
 #define CAN_LOG_QUEUE_LENGTH 32
 #define CAN_LOG_CSV_HEADER \
-    "uptime_ms,format,id,message,valid,node_id,signal1,signal1_value,signal2,signal2_value\r\n"
+    "uptime_ms,format,id,message,valid,node_id,signal1,signal1_value,signal2,signal2_value, signal3,signal3_value\r\n"
 
 /* CAN data decoding constants from the provided DBC file */
 #define TIME_SCALE      0.001
@@ -57,8 +57,18 @@ typedef struct {
     uint8_t  dlc;
     uint32_t id;
     uint8_t  data[8];
+    unsigned long rx_tick;   /* HAL_GetTick() at reception */
 } CAN_Message;
 
+typedef struct {
+    float    rpm;          /* raw, forward = positive */
+    float    rpm_filt;     /* smoothed */
+    float    mph;          /* raw speed from rpm */
+    float    mph_filt;     /* smoothed speed, for the display */
+    double   total_revs;
+    float    distance_m;
+    uint32_t last_update;
+} WheelData;
 /* ------------------------------------------------------------------ */
 /* CAN RX / TX                                                         */
 /* ------------------------------------------------------------------ */
@@ -128,4 +138,10 @@ void handle_message(const CAN_Message *msg);
 /* Thermistor temperature in degrees Fahrenheit (NaN if adc is invalid). */
 float readTempC(int adc);
 
+bool CAN_GetWheel(uint8_t node, uint32_t timeout_ms, WheelData *out);
+
+HAL_StatusTypeDef Throttle_Sample(ADC_HandleTypeDef *hadc);
+uint8_t           Throttle_GetCommand(float dt_s);
+
 #endif /* CAN_COMM_H */
+
