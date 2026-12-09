@@ -89,6 +89,7 @@ uint8_t StartMSG[] = "Starting I2C Scanning: \r\n";
 uint8_t EndMSG[] = "Done! \r\n\r\n";
 
 
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -100,6 +101,9 @@ TaskHandle_t ThrottleCanTask = NULL;
 static QueueHandle_t lcdUpdateQueue = NULL;
 static QueueHandle_t canLogQueue = NULL;
 TaskHandle_t ServoTask = NULL;
+
+static StaticTask_t ServoTaskTCB;
+static StackType_t ServoTaskStack[128];
 
 #define LCD_SD_STATUS_LENGTH (LCD_COLS + 1U)
 
@@ -145,14 +149,16 @@ static void vLCD_Task(void *pvParameters)
   LCD_DisplaySpeed(&lcd, 0.0f, false);
   LCD_DisplayTime(&lcd, 0, false);
   LCD_PrintLinePadded(&lcd, 3, "SD: STARTING");
-
+  // printf("LCD task started\r\n");
   for (;;)
   {
     if (xQueueReceive(lcdUpdateQueue, &update, portMAX_DELAY) == pdPASS)
     {
+      // printf("LCD task received update of type %d\r\n", (int)update.type);
       if (update.type == LCD_UPDATE_SD_STATUS)
       {
         LCD_PrintLinePadded(&lcd, 3, update.data.sdStatus);
+        // printf("LCD task updated SD status: ");
       }
       else if (update.type == LCD_UPDATE_CAN_MESSAGE)
       {
@@ -164,6 +170,7 @@ static void vLCD_Task(void *pvParameters)
           float speed_mph =
               (float)extract_bits(raw_data, 1, 20) * SPEED_SCALE;
           LCD_DisplaySpeed(&lcd, speed_mph, has_fix);
+          // printf("LCD task updated speed");
         }
         else if (message->id == 0x002u)
         {
@@ -175,10 +182,11 @@ static void vLCD_Task(void *pvParameters)
             uint32_t seconds_since_midnight =
                 (uint32_t)((unix_time_ms / 1000u) % 86400u);
             LCD_DisplayTime(&lcd, seconds_since_midnight, true);
+            // printf("LCD task updated time:");
           }
-          else
-          {
-            LCD_DisplayTime(&lcd, 0, false);
+            else
+            {
+              LCD_DisplayTime(&lcd, 0, false);
           }
         }
       }
@@ -529,9 +537,10 @@ int main(void)
       Error_Handler();
     }
 
-    BaseType_t ServoTaskStatus = xTaskCreate(vServoTask, "servo", 128, NULL, tskIDLE_PRIORITY + 7, &ServoTask);
-    if (ServoTaskStatus != pdPASS) {
-      printf("Servo task creation failed, free heap = %u\r\n", (unsigned)xPortGetFreeHeapSize());
+
+    ServoTask = xTaskCreateStatic(vServoTask, "servo", 128, NULL, tskIDLE_PRIORITY + 6, ServoTaskStack, &ServoTaskTCB);
+    if (ServoTask == NULL) {
+      printf("Servo task creation failed\r\n");
       Error_Handler();
     }
 
@@ -927,11 +936,18 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_15, GPIO_PIN_RESET);
+  // /*Configure GPIO pin Output Level */
+  // HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_15, GPIO_PIN_RESET);
+
+  // /*Configure GPIO pin Output Level */
+  // HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_RESET);
+
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);       /* SD CS idle HIGH */
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET);       /* LCD CS idle HIGH */
 
   /*Configure GPIO pins : PA4 PA15 */
   GPIO_InitStruct.Pin = GPIO_PIN_4|GPIO_PIN_15;

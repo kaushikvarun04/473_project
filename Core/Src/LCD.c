@@ -35,8 +35,11 @@ void LCD_Init(LCD_Handle *lcd, SPI_HandleTypeDef *hspi,
 
 
     HAL_GPIO_WritePin(cs_port, cs_pin, GPIO_PIN_SET);   /* CSB idle HIGH */
+    __HAL_SPI_ENABLE(hspi);                             /* drive SCK to idle HIGH before CS ever goes low */
     HAL_Delay(50);                                      /* power-up settle */
 
+    sendCommand(lcd, 0x38);   /* Function set (sent twice to resync after an MCU-only reset) */
+    HAL_Delay(2);
     sendCommand(lcd, 0x38);   /* Function set: 8-bit, N=1 (gives 4 rows at 20 cols) */
     HAL_Delay(2);
     sendCommand(lcd, 0x0C);   /* Display ON, cursor off, blink off */
@@ -44,7 +47,6 @@ void LCD_Init(LCD_Handle *lcd, SPI_HandleTypeDef *hspi,
     sendCommand(lcd, 0x01);   /* Clear */
     HAL_Delay(5);
     sendCommand(lcd, 0x06);   /* Entry mode: increment, no shift */
-    HAL_Delay(2);
     HAL_Delay(50);
 
     lcd->displayControl = LCD_DISPLAYON;
