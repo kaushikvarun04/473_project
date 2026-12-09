@@ -284,6 +284,8 @@ static void vSdLoggerTask(void *pvParameters)
     {
       printf("SD logger: card mounted\r\n");
       SetSdLcdStatus("SD: MOUNTED");
+      printf("SD stack free: %lu words\r\n",
+       (unsigned long)uxTaskGetStackHighWaterMark(NULL));
       break;
     }
 
@@ -291,16 +293,17 @@ static void vSdLoggerTask(void *pvParameters)
     SetSdLcdError("MOUNT", result);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
-  //loads checkpoints from checkpoints.csv
+  //loads checkpoints from data.csv
   FRESULT res = load_checkpoints("0:/data.csv");
   if(res != FR_OK){
-    printf("Failed to load checkpoints from checkpoints.csv (err: %d)\r\n", res);
+    printf("Failed to load checkpoints from data.csv (err: %d)\r\n", res);
     SetSdLcdStatus("SD: CP LOAD ERR");
     vTaskDelete(NULL);
     return;
   }
 
   SetSdLcdStatus("SD: OPENING FILE");
+  printf("sd opening file \r\n");
   for (;;)
   {
     result = f_open(&logFile, logPath, FA_OPEN_APPEND | FA_WRITE);
@@ -981,6 +984,14 @@ PUTCHAR_PROTOTYPE
 {
   HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 0xFFFF);
   return ch;
+}
+
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  (void)xTask;
+  printf("\r\nSTACK OVERFLOW: %s\r\n", pcTaskName);
+  for (;;);
 }
 
 /* USER CODE END 4 */

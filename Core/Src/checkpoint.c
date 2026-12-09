@@ -6,10 +6,11 @@
 #include "ff.h"
 
 typedef struct {
-    double a;
-    double b;
-    double c;
-    uint32_t exp_time;
+    int8_t a;
+    int8_t b;
+    int16_t exp_time;
+    int c;
+    
 } Checkpoint;
 
 #define MAX_CHECKPOINTS 32
@@ -44,7 +45,7 @@ FRESULT load_checkpoints(const char *path) {
         return FR_INVALID_PARAMETER;
     }
 
-    FIL fil;
+    static FIL fil;
     FRESULT res = f_open(&fil, path, FA_READ);
     if (res != FR_OK) {
         printf("Failed to open %s (err: %d)\r\n", path, res);
@@ -54,7 +55,7 @@ FRESULT load_checkpoints(const char *path) {
     s_total_checkpoints = 0;
     s_current_cp = 0;
 
-    char line[128];
+    static char line[128];
     while (s_total_checkpoints < MAX_CHECKPOINTS && f_gets(line, sizeof(line), &fil) != NULL) {
         line[strcspn(line, "\r\n")] = '\0';
         if (line[0] == '\0') {
@@ -77,9 +78,9 @@ FRESULT load_checkpoints(const char *path) {
         }
 
         Checkpoint *cp = &s_checkpoints[s_total_checkpoints];
-        cp->a = strtod(cols[1], NULL);
-        cp->b = strtod(cols[3], NULL);
-        cp->c = strtod(cols[5], NULL);
+        cp->a = strtof(cols[1], NULL);
+        cp->b = strtof(cols[3], NULL);
+        cp->c = strtof(cols[5], NULL);
         cp->exp_time = (uint32_t)strtoul(cols[8], NULL, 10);
 
         s_total_checkpoints++;
